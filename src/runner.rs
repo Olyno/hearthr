@@ -114,6 +114,9 @@ mod tests {
             windows_env_drop: vec![],
             env_file: PathBuf::from("/tmp/probe/launch.env"),
             data_dir: PathBuf::from("/tmp/probe"),
+            healthcheck: None,
+            log_rotation: None,
+            env_provider_cmd: None,
         }
     }
 

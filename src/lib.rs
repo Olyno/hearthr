@@ -49,6 +49,9 @@
 //!     windows_env_drop: vec![],
 //!     env_file: PathBuf::from("/home/me/.local/share/mydoor/launch.env"),
 //!     data_dir: PathBuf::from("/home/me/.local/share/mydoor"),
+//!     healthcheck: None,
+//!     log_rotation: None,
+//!     env_provider_cmd: None,
 //! };
 //! // The pairs are the service's launch environment, from wherever the
 //! // caller keeps secrets.
@@ -75,17 +78,32 @@
 //! keeps everything else standing. A machine without a runner gets an
 //! error, never a panic.
 
+pub mod env_provider;
+pub mod healthcheck;
 mod io;
 pub mod launchd;
+pub mod log_rotation;
 mod orchestration;
 mod runner;
 pub mod service;
 mod spec;
 pub mod systemd;
 pub mod windows;
+
+pub use env_provider::{
+    fetch_env_pairs, merge_env_pairs, redact_pairs, spawn_with_env_provider, EnvProviderCmd,
+    RedactedEnvPair, ResolvedEnv, REDACTED_VALUE,
+};
+pub use healthcheck::{
+    check_health, check_health_once, wait_for_healthy, HealthProbe, HealthStatus, Healthcheck,
+};
 pub use io::exec;
+pub use log_rotation::{
+    list_log_files, read_log_tail, rotate_log, rotated_log_path, LogRotation, RotatingWriter,
+};
 pub use orchestration::{
-    install, installed, probe, read_spec, set_running, sync_launch_env, uninstall,
+    install, installed, probe, read_logs, read_spec, redacted_provider_env, resolve_provider_env,
+    rotate_logs, set_running, spawn_with_provider, sync_launch_env, uninstall,
 };
 pub use runner::{detect, detect_os, OsServiceRunner};
 pub use service::{IntoEnvPairs, Service, ServiceBuilder};

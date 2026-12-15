@@ -102,6 +102,13 @@ impl OsServiceRunner for WindowsTaskRunner {
         if dir.contains('%') {
             return Some(format!("data dir carries a percent: {dir}"));
         }
+        if spec.log_rotation.is_some() {
+            let log_file = spec.log_path();
+            let log_str = log_file.to_string_lossy();
+            if log_str.contains('"') || log_str.contains('%') {
+                return Some(format!("log path carries % or a quote: {log_str}"));
+            }
+        }
         for word in spec.windows_exec() {
             if word.contains('"') {
                 return Some(format!("exec word carries a quote: {word}"));
@@ -230,18 +237,18 @@ fn wrapper_cmd(spec: &ServiceSpec, env: &[(String, String)]) -> String {
     // Every exec word is one quoted word — the binary path (APPDATA
     // paths carry spaces by construction) and every argument, so no
     // metacharacter in a value can reach cmd as grammar.
-    let args = spec
+    let cmd_line = spec
         .windows_exec()
         .into_iter()
-        .skip(1)
         .map(|arg| format!("\"{arg}\""))
         .collect::<Vec<_>>()
         .join(" ");
-    out.push_str(&format!(
-        "\"{}\" {}\r\n",
-        spec.binary.to_string_lossy(),
-        args
-    ));
+    let redirect = if spec.log_rotation.is_some() {
+        format!(" >> \"{}\" 2>&1", spec.log_path().to_string_lossy())
+    } else {
+        String::new()
+    };
+    out.push_str(&format!("{cmd_line}{redirect}\r\n"));
     out
 }
 
@@ -325,6 +332,9 @@ mod tests {
             windows_env_drop: vec!["MYDOOR_JSON".into()],
             env_file: data.join("launch.env"),
             data_dir: data.to_path_buf(),
+            healthcheck: None,
+            log_rotation: None,
+            env_provider_cmd: None,
         }
     }
 
@@ -551,5 +561,31 @@ mod tests {
             cmd.args[3], "(Get-ScheduledTaskInfo -TaskName 'Bob''s Door').TaskState -ne 'Ready'",
             "the name doubles its quote; the grammar quotes stay one pair"
         );
+    }
+
+    #[test]
+    fn log_rotation_redirects_wrapper_and_provider_secrets_never_leak_into_artifacts() {
+        let data = Path::new("C:\\Users\\me\\AppData\\Roaming\\mydoor");
+        let runner = WindowsTaskRunner;
+        let mut svc_spec = spec(data);
+        svc_spec.log_rotation = Some(
+            crate::log_rotation::LogRotation::new(4096, 2)
+                .with_log_dir("C:\\Users\\me\\Logs\\mydoor"),
+        );
+        svc_spec.env_provider_cmd = Some(crate::env_provider::EnvProviderCmd::new(
+            "printf",
+            ["PROVIDER_SECRET=leaked-value\n"],
+        ));
+
+        assert!(runner.validate(&svc_spec, &[]).is_none());
+        let files = runner.install_files(&svc_spec, &[]);
+        let wrapper = &files[0].contents;
+        let xml = &files[1].contents;
+        assert!(wrapper.contains(">> \"C:\\Users\\me\\Logs\\mydoor"));
+        assert!(wrapper.contains("mydoor.log\" 2>&1"));
+        assert!(!wrapper.contains("leaked-value"));
+        assert!(!wrapper.contains("PROVIDER_SECRET"));
+        assert!(!xml.contains("leaked-value"));
+        assert!(!xml.contains("PROVIDER_SECRET"));
     }
 }

@@ -33,6 +33,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::env_provider::{EnvProviderCmd, RedactedEnvPair, ResolvedEnv};
+use crate::healthcheck::{self, HealthStatus, Healthcheck};
+use crate::log_rotation::LogRotation;
 use crate::orchestration;
 use crate::spec::{ServiceSpec, ServiceState, UnitId};
 
@@ -78,6 +81,9 @@ pub struct ServiceBuilder {
     windows_env_drop: Vec<String>,
     data_dir: Option<PathBuf>,
     env_file: Option<PathBuf>,
+    healthcheck: Option<Healthcheck>,
+    log_rotation: Option<LogRotation>,
+    env_provider_cmd: Option<EnvProviderCmd>,
 }
 
 impl ServiceBuilder {
@@ -185,6 +191,24 @@ impl ServiceBuilder {
         self
     }
 
+    /// Configure an optional readiness/liveness healthcheck probe.
+    pub fn healthcheck(mut self, healthcheck: Healthcheck) -> ServiceBuilder {
+        self.healthcheck = Some(healthcheck);
+        self
+    }
+
+    /// Configure bounded log rotation for this service's log files.
+    pub fn log_rotation(mut self, rotation: LogRotation) -> ServiceBuilder {
+        self.log_rotation = Some(rotation);
+        self
+    }
+
+    /// Configure an external secret/environment provider hook executed at runtime.
+    pub fn env_provider_cmd(mut self, cmd: EnvProviderCmd) -> ServiceBuilder {
+        self.env_provider_cmd = Some(cmd);
+        self
+    }
+
     /// Validate, derive, and materialise the data directory. The
     /// secret-free [`Service`] that comes back can be cloned, stored,
     /// or serialised through its [`spec`](Service::spec).
@@ -251,6 +275,9 @@ impl ServiceBuilder {
                 windows_env_drop: self.windows_env_drop.clone(),
                 env_file,
                 data_dir,
+                healthcheck: self.healthcheck,
+                log_rotation: self.log_rotation,
+                env_provider_cmd: self.env_provider_cmd,
             },
         })
     }
@@ -293,6 +320,18 @@ impl Service {
     /// of the low-level functions in the crate root.
     pub fn spec(&self) -> &ServiceSpec {
         &self.spec
+    }
+
+    /// Derive the platform-conventional data directory for `name` without
+    /// creating any directories on disk.
+    pub fn default_data_dir(name: impl AsRef<str>) -> PathBuf {
+        let words = split_words(name.as_ref());
+        let slug = if words.is_empty() {
+            "service".into()
+        } else {
+            words.join("-").to_lowercase()
+        };
+        default_data_dir(&slug)
     }
 
     /// Derive the three platform names from one human label, exactly as
@@ -372,6 +411,55 @@ impl Service {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Execute the configured [`Healthcheck`] probe (with configured retries),
+    /// or `None` if no healthcheck is configured on the spec.
+    pub fn health(&self) -> Option<HealthStatus> {
+        self.spec
+            .healthcheck
+            .as_ref()
+            .map(healthcheck::check_health)
+    }
+
+    /// Poll the configured [`Healthcheck`] probe until healthy or `timeout`
+    /// elapses, returning `None` if no healthcheck is configured.
+    pub fn wait_for_healthy(&self, timeout: Duration) -> Option<HealthStatus> {
+        self.spec
+            .healthcheck
+            .as_ref()
+            .map(|hc| healthcheck::wait_for_healthy(hc, timeout))
+    }
+
+    /// Rotate the service's active log file according to `log_rotation`.
+    pub fn rotate_logs(&self) -> Result<bool, String> {
+        orchestration::rotate_logs(&self.spec)
+    }
+
+    /// Read up to the last `tail_lines` lines from the service's log files.
+    pub fn read_logs(&self, tail_lines: usize) -> Result<Vec<String>, String> {
+        orchestration::read_logs(&self.spec, tail_lines)
+    }
+
+    /// Run `env_provider_cmd` (when configured) and return resolved pairs
+    /// wrapped in [`ResolvedEnv`].
+    pub fn resolve_provider_env(&self) -> Result<ResolvedEnv, String> {
+        orchestration::resolve_provider_env(&self.spec)
+    }
+
+    /// Run `env_provider_cmd` (when configured) and return only redacted
+    /// `(key, "<redacted>")` summaries without logging secret values.
+    pub fn redacted_provider_env(&self) -> Result<Vec<RedactedEnvPair>, String> {
+        orchestration::redacted_provider_env(&self.spec)
+    }
+
+    /// Spawn the service binary directly with `base_env` merged with any
+    /// `env_provider_cmd` leases in memory, returning redacted key summaries.
+    pub fn spawn_with_provider(
+        &self,
+        base_env: impl IntoEnvPairs,
+    ) -> Result<(std::process::Child, Vec<RedactedEnvPair>), String> {
+        orchestration::spawn_with_provider(&self.spec, &base_env.into_env_pairs())
     }
 }
 
@@ -462,13 +550,16 @@ mod tests {
         }
     }
 
-    fn builder() -> ServiceBuilder {
-        ServiceBuilder::new("My Door").program(abs("/usr/bin/mydoor"))
+    fn builder(data_dir: &std::path::Path) -> ServiceBuilder {
+        ServiceBuilder::new("My Door")
+            .program(abs("/usr/bin/mydoor"))
+            .data_dir(data_dir)
     }
 
     #[test]
     fn one_name_derives_the_three_platform_grammars() {
-        let service = builder().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let service = builder(dir.path()).build().unwrap();
         assert_eq!(service.spec().id.systemd, "my-door.service");
         assert_eq!(service.spec().id.launchd, "com.hearthr.my-door");
         assert_eq!(service.spec().id.windows, "My Door");
@@ -477,8 +568,10 @@ mod tests {
 
     #[test]
     fn a_single_word_slug_keeps_its_shape() {
+        let dir = tempfile::tempdir().unwrap();
         let service = ServiceBuilder::new("mydoor")
             .program(abs("/usr/local/bin/mydoor"))
+            .data_dir(dir.path())
             .build()
             .unwrap();
         assert_eq!(service.spec().id.systemd, "mydoor.service");
@@ -488,7 +581,8 @@ mod tests {
 
     #[test]
     fn every_derivation_is_overridable() {
-        let service = builder()
+        let dir = tempfile::tempdir().unwrap();
+        let service = builder(dir.path())
             .systemd_unit("my-endpoint")
             .job_label("com.example.endpoint")
             .task_name("My Endpoint")
@@ -501,7 +595,11 @@ mod tests {
 
     #[test]
     fn reverse_domain_swaps_the_label_prefix() {
-        let service = builder().reverse_domain("com.example").build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let service = builder(dir.path())
+            .reverse_domain("com.example")
+            .build()
+            .unwrap();
         assert_eq!(service.spec().id.launchd, "com.example.my-door");
     }
 
@@ -531,15 +629,14 @@ mod tests {
     #[test]
     fn paths_default_to_the_platform_home_and_can_be_moved() {
         let dir = tempfile::tempdir().unwrap();
-        let service = builder().data_dir(dir.path().join("svc")).build().unwrap();
+        let service = builder(&dir.path().join("svc")).build().unwrap();
         assert!(dir.path().join("svc").is_dir());
         assert_eq!(
             service.spec().env_file,
             dir.path().join("svc").join("launch.env")
         );
         // An explicit env_file survives the data dir defaulting.
-        let service = builder()
-            .data_dir(dir.path().join("svc"))
+        let service = builder(&dir.path().join("svc"))
             .env_file(dir.path().join("custom.env"))
             .build()
             .unwrap();
@@ -549,7 +646,12 @@ mod tests {
     #[test]
     fn handle_rehydrates_from_the_spec_file_install_leaves() {
         let dir = tempfile::tempdir().unwrap();
-        let service = builder().data_dir(dir.path()).build().unwrap();
+        let service = builder(dir.path())
+            .healthcheck(Healthcheck::tcp("127.0.0.1:8765"))
+            .log_rotation(LogRotation::new(4096, 3))
+            .env_provider_cmd(EnvProviderCmd::new("printf", ["K=V\n"]))
+            .build()
+            .unwrap();
         // install() writes this file through the core; write the same
         // bytes to prove the round-trip without touching the OS.
         std::fs::write(

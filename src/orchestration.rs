@@ -83,6 +83,77 @@ pub fn set_running(spec: &ServiceSpec, on: bool) -> Result<ServiceState, String>
     Ok(status_line(&*runner, spec, detail))
 }
 
+/// Rotate the active service log file if `spec.log_rotation` is configured
+/// and the file has reached `max_bytes`.
+pub fn rotate_logs(spec: &ServiceSpec) -> Result<bool, String> {
+    let Some(ref rotation) = spec.log_rotation else {
+        return Ok(false);
+    };
+    let log_file = spec.log_path();
+    if let Some(parent) = log_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("creating {}: {err}", parent.display()))?;
+        }
+    }
+    crate::log_rotation::rotate_log(&log_file, rotation)
+}
+
+/// Read up to the last `tail_lines` lines from the service's log files.
+pub fn read_logs(spec: &ServiceSpec, tail_lines: usize) -> Result<Vec<String>, String> {
+    let max_files = spec
+        .log_rotation
+        .as_ref()
+        .map_or(0, |rotation| rotation.max_files);
+    crate::log_rotation::read_log_tail(&spec.log_path(), max_files, tail_lines)
+}
+
+/// Invoke `spec.env_provider_cmd` (when set) and return resolved pairs
+/// inside [`ResolvedEnv`], whose `Debug` representation redacts all values.
+pub fn resolve_provider_env(
+    spec: &ServiceSpec,
+) -> Result<crate::env_provider::ResolvedEnv, String> {
+    match spec.env_provider_cmd.as_ref() {
+        Some(cmd) => crate::env_provider::fetch_env_pairs(cmd),
+        None => Ok(crate::env_provider::ResolvedEnv::from_pairs(Vec::new())),
+    }
+}
+
+/// Invoke `spec.env_provider_cmd` (when set) and return only redacted
+/// `(key, "<redacted>")` pairs without exposing or logging secret values.
+pub fn redacted_provider_env(
+    spec: &ServiceSpec,
+) -> Result<Vec<crate::env_provider::RedactedEnvPair>, String> {
+    resolve_provider_env(spec).map(|resolved| resolved.redacted())
+}
+
+/// Spawn the service binary directly with `base_env` merged with any
+/// `env_provider_cmd` leases strictly in memory, returning the child handle
+/// and redacted summaries of the injected keys.
+pub fn spawn_with_provider(
+    spec: &ServiceSpec,
+    base_env: &[(String, String)],
+) -> Result<
+    (
+        std::process::Child,
+        Vec<crate::env_provider::RedactedEnvPair>,
+    ),
+    String,
+> {
+    let exec_words = if cfg!(windows) {
+        spec.windows_exec()
+    } else {
+        spec.unix_exec()
+    };
+    let args = exec_words.get(1..).unwrap_or(&[]);
+    crate::env_provider::spawn_with_env_provider(
+        &spec.binary,
+        args,
+        base_env,
+        spec.env_provider_cmd.as_ref(),
+    )
+}
+
 /// The launch environment changed (a rotated bearer, an added secret):
 /// re-render the files and — only when the service is actually up and the
 /// caller allows the bounce — restart it, so a change lands within one
@@ -151,6 +222,7 @@ pub(crate) fn install_with(
     for file in files {
         write_file(&file)?;
     }
+    rotate_logs(spec)?;
     run_all(&runner.install_cmds(spec), run)?;
     Ok(())
 }
@@ -189,6 +261,9 @@ pub(crate) fn set_running_with(
     on: bool,
     run: &mut Run<'_>,
 ) -> Result<Option<String>, String> {
+    if on {
+        rotate_logs(spec)?;
+    }
     let cmds = if on {
         runner.start_cmds(spec)
     } else {
@@ -209,6 +284,7 @@ pub(crate) fn sync_with(
         write_file(&file)?;
     }
     if restart {
+        rotate_logs(spec)?;
         run_all(&runner.restart_cmds(spec), run)?;
     }
     Ok(())
@@ -224,13 +300,19 @@ fn status_line(
         "launchd" => spec.id.launchd.clone(),
         _ => spec.id.windows.clone(),
     };
-    let is_up = runner.installed(spec) && runner.running(spec);
+    let is_installed = runner.installed(spec);
+    let is_up = is_installed && runner.running(spec);
+    let health = match (is_up, spec.healthcheck.as_ref()) {
+        (true, Some(healthcheck)) => Some(crate::healthcheck::check_health_once(healthcheck)),
+        _ => None,
+    };
     ServiceState {
         kind: runner.name().to_string(),
         unit,
-        installed: runner.installed(spec),
+        installed: is_installed,
         running: is_up,
         detail,
+        health,
     }
 }
 
@@ -292,6 +374,9 @@ mod tests {
             windows_env_drop: vec![],
             env_file: home.join("data/launch.env"),
             data_dir: home.join("data"),
+            healthcheck: None,
+            log_rotation: None,
+            env_provider_cmd: None,
         }
     }
 
@@ -666,5 +751,97 @@ mod tests {
             &rec.seen()[..],
             &["fakectl start".to_string(), "fakectl stop".to_string()][..]
         );
+    }
+
+    #[test]
+    fn start_rotates_oversized_log_when_log_rotation_is_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc_spec = spec(dir.path());
+        svc_spec.log_rotation = Some(crate::log_rotation::LogRotation::new(8, 2));
+        std::fs::create_dir_all(&svc_spec.data_dir).unwrap();
+        std::fs::write(svc_spec.log_path(), "0123456789").unwrap();
+
+        let rec = Recorder::new();
+        set_running_with(&FakeRunner, &svc_spec, true, &mut rec.run()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(svc_spec.log_path()).unwrap(), "");
+        let rotated = crate::log_rotation::rotated_log_path(&svc_spec.log_path(), 1);
+        assert_eq!(std::fs::read_to_string(rotated).unwrap(), "0123456789");
+    }
+
+    struct RunningFakeRunner;
+    impl OsServiceRunner for RunningFakeRunner {
+        fn name(&self) -> &'static str {
+            FakeRunner.name()
+        }
+        fn installed(&self, spec: &ServiceSpec) -> bool {
+            FakeRunner.installed(spec)
+        }
+        fn install_files(
+            &self,
+            spec: &ServiceSpec,
+            env: &[(String, String)],
+        ) -> Vec<crate::spec::ServiceFile> {
+            FakeRunner.install_files(spec, env)
+        }
+        fn install_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.install_cmds(spec)
+        }
+        fn uninstall_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.uninstall_cmds(spec)
+        }
+        fn uninstall_files(&self, spec: &ServiceSpec) -> Vec<PathBuf> {
+            FakeRunner.uninstall_files(spec)
+        }
+        fn start_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.start_cmds(spec)
+        }
+        fn stop_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.stop_cmds(spec)
+        }
+        fn restart_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.restart_cmds(spec)
+        }
+        fn running(&self, _spec: &ServiceSpec) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn status_line_populates_health_when_running_and_configured() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _accept = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc_spec = spec(dir.path());
+        svc_spec.healthcheck = Some(crate::healthcheck::Healthcheck::tcp(addr.to_string()));
+        let rec = Recorder::new();
+        install_with(&RunningFakeRunner, &svc_spec, &[], &mut rec.run()).unwrap();
+
+        let state = status_line(&RunningFakeRunner, &svc_spec, None);
+        assert!(state.installed);
+        assert!(state.running);
+        let health = state.health.expect("healthcheck should run when up");
+        assert!(health.healthy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redacted_provider_env_returns_keys_without_exposing_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc_spec = spec(dir.path());
+        svc_spec.env_provider_cmd = Some(crate::env_provider::EnvProviderCmd::new(
+            "printf",
+            ["LEASED_SECRET=very-sensitive-token\n"],
+        ));
+
+        let redacted = redacted_provider_env(&svc_spec).unwrap();
+        assert_eq!(redacted.len(), 1);
+        assert_eq!(redacted[0].key, "LEASED_SECRET");
+        assert_eq!(redacted[0].value, crate::env_provider::REDACTED_VALUE);
+        assert!(!format!("{redacted:?}").contains("very-sensitive-token"));
     }
 }

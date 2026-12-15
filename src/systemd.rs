@@ -218,6 +218,17 @@ fn unit_file(spec: &ServiceSpec) -> String {
         .map(|arg| systemd_quote(&arg))
         .collect::<Vec<_>>()
         .join(" ");
+    let log_lines = match spec.log_rotation {
+        Some(_) => {
+            let escaped = spec
+                .log_path()
+                .to_string_lossy()
+                .replace('%', "%%")
+                .replace('$', "$$");
+            format!("StandardOutput=append:{escaped}\nStandardError=append:{escaped}\n")
+        }
+        None => String::new(),
+    };
     format!(
         "[Unit]\n\
          Description={}\n\
@@ -228,6 +239,7 @@ fn unit_file(spec: &ServiceSpec) -> String {
          Type=simple\n\
          EnvironmentFile={}\n\
          ExecStart={exec}\n\
+         {log_lines}\
          Restart=on-failure\n\
          RestartSec=5\n\
          \n\
@@ -303,6 +315,9 @@ mod tests {
             windows_env_drop: vec![],
             env_file: home.join("data/launch.env"),
             data_dir: home.join("data"),
+            healthcheck: None,
+            log_rotation: None,
+            env_provider_cmd: None,
         }
     }
 
@@ -500,5 +515,26 @@ mod tests {
             bare.install_cmds(&spec(Path::new("/h")))[0].args,
             vec!["enable-linger"]
         );
+    }
+
+    #[test]
+    fn log_rotation_adds_append_directives_and_provider_secrets_never_leak_into_unit() {
+        let home = Path::new("/fake-home");
+        let runner = SystemdUserRunner::at(home);
+        let mut svc_spec = spec(home);
+        svc_spec.log_rotation =
+            Some(crate::log_rotation::LogRotation::new(1024, 3).with_log_dir(home.join("logs")));
+        svc_spec.env_provider_cmd = Some(crate::env_provider::EnvProviderCmd::new(
+            "printf",
+            ["PROVIDER_SECRET=leaked-value\n"],
+        ));
+
+        let files = runner.install_files(&svc_spec, &[]);
+        let unit = &files[0].contents;
+        assert!(unit.contains("StandardOutput=append:"));
+        assert!(unit.contains("StandardError=append:"));
+        assert!(unit.contains("mydoor.log"));
+        assert!(!unit.contains("leaked-value"));
+        assert!(!unit.contains("PROVIDER_SECRET"));
     }
 }

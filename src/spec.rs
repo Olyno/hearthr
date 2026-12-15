@@ -2,6 +2,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::env_provider::EnvProviderCmd;
+use crate::healthcheck::{HealthStatus, Healthcheck};
+use crate::log_rotation::LogRotation;
+
 /// The names the three OS runners know this service by. Each platform
 /// spells identifiers in its own grammar (a unit file stem, a reverse-DNS
 /// label, a free-text task name), so the spec carries all three rather
@@ -64,6 +68,16 @@ pub struct ServiceSpec {
     /// The caller-owned data dir: holds the spec file the install leaves
     /// behind, the Windows artifacts, and the service's stderr log.
     pub data_dir: PathBuf,
+    /// Optional readiness/liveness healthcheck probe configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<Healthcheck>,
+    /// Optional bounded log-rotation policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_rotation: Option<LogRotation>,
+    /// Optional external command invoked at runtime to resolve leased
+    /// environment pairs without embedding secrets into unit/plist/XML files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_provider_cmd: Option<EnvProviderCmd>,
 }
 
 impl ServiceSpec {
@@ -94,13 +108,16 @@ impl ServiceSpec {
             .collect()
     }
 
-    /// The log file the Windows/launchd artifacts point stderr into: a
-    /// daemon nobody reads from must still tell someone why it died.
-    pub(crate) fn log_path(&self) -> PathBuf {
-        self.data_dir.join(format!(
-            "{}.log",
-            self.id.systemd.trim_end_matches(".service")
-        ))
+    /// The active log file path targeted by OS adapters and log rotation.
+    /// Uses `log_rotation.log_dir` when set, otherwise `data_dir`.
+    pub fn log_path(&self) -> PathBuf {
+        let stem = self.id.systemd.trim_end_matches(".service");
+        let dir = self
+            .log_rotation
+            .as_ref()
+            .and_then(|rotation| rotation.log_dir.as_deref())
+            .unwrap_or(self.data_dir.as_path());
+        dir.join(format!("{stem}.log"))
     }
 }
 
@@ -123,6 +140,9 @@ pub struct ServiceState {
     /// Shown as detail, never parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Healthcheck probe result when the service is running and configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthStatus>,
 }
 
 /// One OS command an adapter wants run: the program and its argv, never
@@ -171,4 +191,53 @@ pub struct ServiceFile {
     pub path: PathBuf,
     pub contents: String,
     pub secret: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v01_json_deserializes_with_default_v02_fields() {
+        let legacy_json = r#"{
+            "id": {
+                "systemd": "mydoor.service",
+                "launchd": "com.example.mydoor",
+                "windows": "My Door"
+            },
+            "displayName": "My Door",
+            "binary": "/usr/bin/mydoor",
+            "args": ["--port", "8765"],
+            "envFile": "/tmp/mydoor/launch.env",
+            "dataDir": "/tmp/mydoor"
+        }"#;
+        let parsed: ServiceSpec = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.healthcheck.is_none());
+        assert!(parsed.log_rotation.is_none());
+        assert!(parsed.env_provider_cmd.is_none());
+        assert_eq!(parsed.log_path(), PathBuf::from("/tmp/mydoor/mydoor.log"));
+    }
+
+    #[test]
+    fn log_path_honors_custom_log_dir_when_configured() {
+        let spec = ServiceSpec {
+            id: UnitId {
+                systemd: "mydoor.service".into(),
+                launchd: "com.example.mydoor".into(),
+                windows: "My Door".into(),
+            },
+            display_name: "My Door".into(),
+            binary: PathBuf::from("/usr/bin/mydoor"),
+            args: Vec::new(),
+            unix_args: Vec::new(),
+            windows_args: Vec::new(),
+            windows_env_drop: Vec::new(),
+            env_file: PathBuf::from("/tmp/mydoor/launch.env"),
+            data_dir: PathBuf::from("/tmp/mydoor"),
+            healthcheck: None,
+            log_rotation: Some(LogRotation::new(1024, 3).with_log_dir("/var/log/mydoor")),
+            env_provider_cmd: None,
+        };
+        assert_eq!(spec.log_path(), PathBuf::from("/var/log/mydoor/mydoor.log"));
+    }
 }

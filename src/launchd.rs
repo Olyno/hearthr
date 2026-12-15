@@ -220,6 +220,12 @@ fn plist_file(spec: &ServiceSpec, env: &[(String, String)]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let log_path_xml = xml_escape(&spec.log_path().to_string_lossy());
+    let stdout_entry = if spec.log_rotation.is_some() {
+        format!("    <key>StandardOutPath</key>\n    <string>{log_path_xml}</string>\n")
+    } else {
+        String::new()
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -241,7 +247,7 @@ fn plist_file(spec: &ServiceSpec, env: &[(String, String)]) -> String {
     <true/>
     <key>ThrottleInterval</key>
     <integer>10</integer>
-    <key>StandardErrorPath</key>
+{}    <key>StandardErrorPath</key>
     <string>{}</string>
 </dict>
 </plist>
@@ -249,7 +255,8 @@ fn plist_file(spec: &ServiceSpec, env: &[(String, String)]) -> String {
         xml_escape(&spec.id.launchd),
         args,
         variables,
-        xml_escape(&spec.log_path().to_string_lossy())
+        stdout_entry,
+        log_path_xml
     )
 }
 
@@ -293,6 +300,9 @@ mod tests {
             windows_env_drop: vec![],
             env_file: home.join("data/launch.env"),
             data_dir: home.join("data"),
+            healthcheck: None,
+            log_rotation: None,
+            env_provider_cmd: None,
         }
     }
 
@@ -429,5 +439,26 @@ mod tests {
     #[test]
     fn xml_escape_holds_the_grammar() {
         assert_eq!(xml_escape("a&b<c>d"), "a&amp;b&lt;c&gt;d");
+    }
+
+    #[test]
+    fn log_rotation_adds_stdout_path_and_provider_secrets_never_leak_into_plist() {
+        let home = Path::new("/Users/me");
+        let runner = LaunchAgentRunner::at(home, 501);
+        let mut svc_spec = spec(home);
+        svc_spec.log_rotation =
+            Some(crate::log_rotation::LogRotation::new(4096, 2).with_log_dir(home.join("logs")));
+        svc_spec.env_provider_cmd = Some(crate::env_provider::EnvProviderCmd::new(
+            "printf",
+            ["PROVIDER_SECRET=leaked-value\n"],
+        ));
+
+        let files = runner.install_files(&svc_spec, &[]);
+        let plist = &files[0].contents;
+        assert!(plist.contains("<key>StandardOutPath</key>"));
+        assert!(plist.contains("<key>StandardErrorPath</key>"));
+        assert!(plist.contains("mydoor.log"));
+        assert!(!plist.contains("leaked-value"));
+        assert!(!plist.contains("PROVIDER_SECRET"));
     }
 }
