@@ -1,8 +1,17 @@
 //! Pure-std service healthcheck configuration, probe runner, and status reporting.
+//!
+//! Every probe is bounded by a monotonic deadline: name resolution,
+//! connect, request/response, command execution with process-group
+//! teardown, and the sleeps between retries all spend from one budget.
+//! Failure details carry a safe category (`timeout`, `connect_refused`,
+//! `malformed_http`, `http_status_<code>`, `command_exit_<code>`,
+//! `dns_failed`, `deadline_exceeded`, ...) — never raw probe output and
+//! never a credential-bearing URL.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +27,13 @@ pub const DEFAULT_RETRIES: u32 = 3;
 
 const HTTP_PREFIX: &str = "http://";
 const MAX_HTTP_RESPONSE_BYTES: usize = 4096;
+/// Hard ceiling on bytes drained from one of a command probe's output
+/// pipes. Past the cap the reader stops: a chatty (or hostile) probe can
+/// grow the launcher's memory no further than this.
+const MAX_COMMAND_OUTPUT_BYTES: usize = 8 * 1024;
 const POLL_SLEEP_MS: u64 = 10;
+/// Returned when the whole budget was spent before a probe could start.
+const DEADLINE_EXCEEDED: &str = "deadline_exceeded: no budget left for probes";
 
 fn default_interval_secs() -> u64 {
     DEFAULT_INTERVAL_SECS
@@ -125,30 +140,18 @@ pub struct HealthStatus {
     pub attempts: u32,
     /// Total elapsed milliseconds across the probe run.
     pub latency_ms: u64,
-    /// Diagnostic message or status summary, when available.
+    /// Safe diagnostic: a failure category (`timeout`, `connect_refused`,
+    /// `malformed_http`, `http_status_<code>`, `command_exit_<code>`,
+    /// `dns_failed`, `deadline_exceeded`, ...) with context that never
+    /// carries raw probe output or credential-bearing URLs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
 /// Run a single healthcheck probe attempt without retrying.
 pub fn check_health_once(config: &Healthcheck) -> HealthStatus {
-    let started = Instant::now();
-    let timeout = Duration::from_secs(config.timeout_secs.max(1));
-
-    match execute_probe(&config.probe, timeout) {
-        Ok(detail) => HealthStatus {
-            healthy: true,
-            attempts: 1,
-            latency_ms: elapsed_ms(started),
-            detail: Some(detail),
-        },
-        Err(err) => HealthStatus {
-            healthy: false,
-            attempts: 1,
-            latency_ms: elapsed_ms(started),
-            detail: Some(err),
-        },
-    }
+    let mut dns = None;
+    check_health_attempt(config, &mut dns)
 }
 
 /// Run a healthcheck up to `config.retries` attempts, sleeping `config.interval_secs` between failures.
@@ -157,9 +160,12 @@ pub fn check_health(config: &Healthcheck) -> HealthStatus {
     let max_attempts = config.retries.max(1);
     let interval = Duration::from_secs(config.interval_secs);
     let mut last_detail = None;
+    // One name-resolution helper for the whole run: retries never pile a
+    // second blocked lookup on top of the first.
+    let mut dns = None;
 
     for attempt in 1..=max_attempts {
-        let single = check_health_once(config);
+        let single = check_health_attempt(config, &mut dns);
         if single.healthy {
             return HealthStatus {
                 healthy: true,
@@ -183,36 +189,77 @@ pub fn check_health(config: &Healthcheck) -> HealthStatus {
     }
 }
 
+/// Outcome of one attempt against the per-attempt timeout floor (used by
+/// the standalone and retry loops, where no larger budget applies).
+fn check_health_attempt(config: &Healthcheck, dns: &mut Option<DnsHelper>) -> HealthStatus {
+    let started = Instant::now();
+    let stop = started + Duration::from_secs(config.timeout_secs.max(1));
+    match execute_probe(&config.probe, stop, dns) {
+        Ok(detail) => HealthStatus {
+            healthy: true,
+            attempts: 1,
+            latency_ms: elapsed_ms(started),
+            detail: Some(detail),
+        },
+        Err(err) => HealthStatus {
+            healthy: false,
+            attempts: 1,
+            latency_ms: elapsed_ms(started),
+            detail: Some(err),
+        },
+    }
+}
+
 /// Poll a healthcheck until it succeeds or `timeout` elapses.
+///
+/// `timeout` is a monotonic total budget: it covers name resolution,
+/// connect, request and response, command execution with teardown, and
+/// the sleeps between attempts. A zero budget starts no probe at all —
+/// nothing is connected to and nothing is spawned.
 pub fn wait_for_healthy(config: &Healthcheck, timeout: Duration) -> HealthStatus {
     let started = Instant::now();
     let deadline = started + timeout;
     let interval = Duration::from_secs(config.interval_secs.max(1));
     let mut attempts: u32 = 0;
+    let mut last_detail: Option<String> = None;
+    let mut dns = None;
 
     loop {
-        attempts = attempts.saturating_add(1);
-        let single = check_health_once(config);
-        if single.healthy {
-            return HealthStatus {
-                healthy: true,
-                attempts,
-                latency_ms: elapsed_ms(started),
-                detail: single.detail,
-            };
-        }
-
-        let now = Instant::now();
-        if now >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return HealthStatus {
                 healthy: false,
                 attempts,
                 latency_ms: elapsed_ms(started),
-                detail: single.detail,
+                detail: Some(last_detail.unwrap_or_else(|| DEADLINE_EXCEEDED.to_string())),
             };
         }
 
-        let remaining = deadline.saturating_duration_since(now);
+        attempts = attempts.saturating_add(1);
+        // The attempt is clamped to whatever budget is left: a configured
+        // per-attempt timeout is a ceiling, never a promise of time.
+        let stop = Instant::now() + Duration::from_secs(config.timeout_secs).min(remaining);
+        match execute_probe(&config.probe, stop, &mut dns) {
+            Ok(detail) => {
+                return HealthStatus {
+                    healthy: true,
+                    attempts,
+                    latency_ms: elapsed_ms(started),
+                    detail: Some(detail),
+                }
+            }
+            Err(err) => last_detail = Some(err),
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return HealthStatus {
+                healthy: false,
+                attempts,
+                latency_ms: elapsed_ms(started),
+                detail: last_detail,
+            };
+        }
         std::thread::sleep(interval.min(remaining));
     }
 }
@@ -221,146 +268,238 @@ fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
-fn execute_probe(probe: &HealthProbe, timeout: Duration) -> Result<String, String> {
+fn execute_probe(
+    probe: &HealthProbe,
+    stop: Instant,
+    dns: &mut Option<DnsHelper>,
+) -> Result<String, String> {
     match probe {
-        HealthProbe::Http { url } => probe_http(url, timeout),
-        HealthProbe::Tcp { addr } => probe_tcp(addr, timeout),
-        HealthProbe::Command { program, args } => probe_command(program, args, timeout),
+        HealthProbe::Http { url } => probe_http(url, stop, dns),
+        HealthProbe::Tcp { addr } => probe_tcp(addr, stop, dns),
+        HealthProbe::Command { program, args } => probe_command(program, args, stop),
     }
 }
 
-fn probe_tcp(addr: &str, timeout: Duration) -> Result<String, String> {
-    let resolved = resolve_addrs(addr)?;
-    connect_any(&resolved, timeout)?;
+fn probe_tcp(addr: &str, stop: Instant, dns: &mut Option<DnsHelper>) -> Result<String, String> {
+    let resolved = resolve_bounded(addr, stop, dns)?;
+    connect_any(&resolved, stop)?;
+    // Dropping the stream closes the connection: the answer was the
+    // handshake, nothing lingers on the probed service.
     Ok(format!("tcp connected {addr}"))
 }
 
-fn probe_http(url: &str, timeout: Duration) -> Result<String, String> {
+fn probe_http(url: &str, stop: Instant, dns: &mut Option<DnsHelper>) -> Result<String, String> {
     let (authority, path) = parse_http_url(url)?;
     let (host_header, connect_target) = normalize_http_authority(&authority)?;
-    let resolved = resolve_addrs(&connect_target)?;
-    let mut stream = connect_any(&resolved, timeout)?;
+    // Every message about this probe renders the redacted form: the
+    // request line may carry a query token, the errors never may.
+    let target = format!(
+        "http://{host_header}{}",
+        path.split(['?', '#']).next().unwrap_or("/")
+    );
 
+    let resolved = resolve_bounded(&connect_target, stop, dns)?;
+    let mut stream = connect_any(&resolved, stop).map_err(|err| format!("{err} [{target}]"))?;
+
+    let socket_timeout = until(stop).max(Duration::from_millis(1));
     stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("setting read timeout for {url}: {err}"))?;
+        .set_read_timeout(Some(socket_timeout))
+        .map_err(|_| "read_failed: cannot set the read timeout".to_string())?;
     stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|err| format!("setting write timeout for {url}: {err}"))?;
+        .set_write_timeout(Some(socket_timeout))
+        .map_err(|_| "write_failed: cannot set the write timeout".to_string())?;
 
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: hearthr\r\n\r\n"
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|err| format!("writing HTTP probe to {url}: {err}"))?;
+    stream.write_all(request.as_bytes()).map_err(|err| {
+        if is_timeout(&err) {
+            "timeout".to_string()
+        } else {
+            format!("write_failed: {err}")
+        }
+    })?;
 
-    let status_line = read_http_status_line(&mut stream, url)?;
+    let status_line = read_http_status_line(&mut stream)?;
     let code = parse_http_status_code(&status_line)?;
     if (200..400).contains(&code) {
         return Ok(format!("http {code}"));
     }
 
-    Err(format!("http {code}: {status_line}"))
+    Err(format!("http_status_{code} [{target}]"))
 }
 
-fn probe_command(program: &str, args: &[String], timeout: Duration) -> Result<String, String> {
+fn probe_command(program: &str, args: &[String], stop: Instant) -> Result<String, String> {
     if program.trim().is_empty() {
-        return Err("healthcheck command program is empty".into());
+        return Err("command_failed: healthcheck command program is empty".into());
     }
 
-    let mut child = ProcessCommand::new(program)
+    let mut builder = ProcessCommand::new(program);
+    builder
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_probe_group(&mut builder);
+
+    let mut child = builder
         .spawn()
-        .map_err(|err| format!("spawning healthcheck {program}: {err}"))?;
+        .map_err(|err| format!("spawn_failed: {program}: {err}"))?;
+    let pid = child.id();
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let deadline = Instant::now() + timeout;
+    // Output is drained on detached, byte-capped readers and discarded:
+    // the verdict is the exit code alone, so a descendant that inherited
+    // the pipes can never hold the wait hostage — the group reap closes
+    // the pipes and the readers end on their own.
+    drain_pipe_detached(child.stdout.take());
+    drain_pipe_detached(child.stderr.take());
 
-    std::thread::scope(|scope| {
-        let out_handle = scope.spawn(move || read_pipe_lossy(stdout));
-        let err_handle = scope.spawn(move || read_pipe_lossy(stderr));
-
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(exit)) => break Ok(exit),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(format!("healthcheck command {program} timed out"));
-                    }
-                    std::thread::sleep(Duration::from_millis(POLL_SLEEP_MS));
+    let exit = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break exit,
+            Ok(None) => {
+                if Instant::now() >= stop {
+                    reap_process(&mut child, pid);
+                    return Err("timeout".into());
                 }
-                Err(err) => break Err(format!("waiting for healthcheck {program}: {err}")),
+                std::thread::sleep(Duration::from_millis(POLL_SLEEP_MS));
             }
-        };
-
-        let out_text = out_handle.join().unwrap_or_default();
-        let err_text = err_handle.join().unwrap_or_default();
-
-        match status {
-            Ok(exit) if exit.success() => Ok(format!("command exited {}", exit)),
-            Ok(exit) => {
-                let detail = if err_text.trim().is_empty() {
-                    out_text.trim().to_string()
-                } else {
-                    err_text.trim().to_string()
-                };
-                if detail.is_empty() {
-                    Err(format!("command exited {exit}"))
-                } else {
-                    Err(format!("command exited {exit}: {detail}"))
-                }
+            Err(err) => {
+                reap_process(&mut child, pid);
+                return Err(format!("command_failed: waiting for {program}: {err}"));
             }
-            Err(err) => Err(err),
         }
+    };
+
+    // Whatever the probe left behind — a backgrounded descendant still
+    // holding the output pipes — is torn down with the group; the direct
+    // child has exited, so `wait` only collects its exit record.
+    reap_group(pid);
+    let _ = child.wait();
+
+    if exit.success() {
+        return Ok("command_ok".to_string());
+    }
+    Err(match exit.code() {
+        Some(code) => format!("command_exit_{code}"),
+        None => "command_exit_signal".into(),
     })
 }
 
-fn read_pipe_lossy(pipe: Option<impl Read>) -> String {
-    let Some(mut reader) = pipe else {
-        return String::new();
+/// Drain one pipe on a detached thread, reading at most
+/// [`MAX_COMMAND_OUTPUT_BYTES`] and keeping the read end open so the
+/// writer's view of the pipe is normal until the probe ends. Nothing is
+/// joined: the readers see EOF the moment the group teardown closes the
+/// write ends, and a reader that lingers costs a parked thread, never a
+/// blocked verdict.
+fn drain_pipe_detached(pipe: Option<impl Read + Send + 'static>) {
+    let Some(mut reader) = pipe else { return };
+    // If the thread cannot start, its pipe handle drops with the closure
+    // and the writer learns EPIPE at the next write — the drain is
+    // diagnostic plumbing, never a dependency.
+    drop(std::thread::Builder::new().name("hearthr-healthcheck-pipe".into()).spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut seen = 0usize;
+        while seen < MAX_COMMAND_OUTPUT_BYTES {
+            match reader.read(&mut buf) {
+                Ok(0) => return,
+                Ok(read) => seen += read,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+    }));
+}
+
+/// A live (or already-answered) name-resolution helper. One slot per
+/// probe run: while a previous lookup is still blocked, no second worker
+/// is ever started.
+type DnsHelper = Receiver<Result<Vec<SocketAddr>, String>>;
+
+/// Resolve `target` without ever blocking past `stop`. IP literals skip
+/// the resolver entirely; a real lookup runs on at most one helper
+/// thread whose result the next attempt can pick up without spawning
+/// another.
+fn resolve_bounded(
+    target: &str,
+    stop: Instant,
+    helper: &mut Option<DnsHelper>,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(sock_addr) = target.parse::<SocketAddr>() {
+        return Ok(vec![sock_addr]);
+    }
+
+    let rx = match helper.take() {
+        Some(rx) => rx,
+        None => {
+            let (tx, rx) = channel();
+            let target = target.to_string();
+            if std::thread::Builder::new()
+                .name("hearthr-healthcheck-dns".into())
+                .spawn(move || {
+                    let _ = tx.send(resolve_addrs(&target));
+                })
+                .is_err()
+            {
+                return Err("dns_failed: name resolution helper could not start".into());
+            }
+            rx
+        }
     };
-    let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+
+    match rx.recv_timeout(until(stop)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            // The single blocked helper stays in its slot: the next
+            // attempt waits on the same lookup instead of stacking a new
+            // worker on the stalled one.
+            *helper = Some(rx);
+            Err("dns_failed: name resolution did not answer inside the probe deadline".into())
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("dns_failed: name resolution helper died before answering".into())
+        }
+    }
 }
 
 fn resolve_addrs(addr: &str) -> Result<Vec<SocketAddr>, String> {
     let addrs: Vec<SocketAddr> = addr
         .to_socket_addrs()
-        .map_err(|err| format!("resolving {addr}: {err}"))?
+        .map_err(|err| format!("dns_failed: resolving {addr}: {err}"))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("no addresses resolved for {addr}"));
+        return Err(format!("dns_failed: no addresses resolved for {addr}"));
     }
     Ok(addrs)
 }
 
-fn connect_any(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, String> {
+fn connect_any(addrs: &[SocketAddr], stop: Instant) -> Result<TcpStream, String> {
     let mut last_err = None;
     for sock_addr in addrs {
-        match TcpStream::connect_timeout(sock_addr, timeout) {
+        let remaining = until(stop);
+        if remaining.is_zero() {
+            return Err("deadline_exceeded: connect budget spent".into());
+        }
+        match TcpStream::connect_timeout(sock_addr, remaining) {
             Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
+            Err(err) => {
+                last_err = Some(if is_timeout(&err) {
+                    "timeout".to_string()
+                } else if err.kind() == ErrorKind::ConnectionRefused {
+                    "connect_refused".to_string()
+                } else {
+                    format!("connect_failed: {sock_addr}: {}", err.kind())
+                });
+            }
         }
     }
-    Err(match last_err {
-        Some(err) => format!("connect failed: {err}"),
-        None => "no addresses to connect".into(),
-    })
+    Err(last_err.unwrap_or_else(|| "connect_failed: no addresses to connect".into()))
 }
 
 fn parse_http_url(url: &str) -> Result<(String, String), String> {
     let Some(rest) = url.strip_prefix(HTTP_PREFIX) else {
-        return Err(format!(
-            "unsupported healthcheck URL (expected {HTTP_PREFIX}...): {url}"
-        ));
+        // The raw URL is never echoed: it may carry credentials.
+        return Err("unsupported_url: only http:// healthcheck URLs are supported".into());
     };
 
     let (authority_raw, path_raw) = match rest.find('/') {
@@ -373,7 +512,7 @@ fn parse_http_url(url: &str) -> Result<(String, String), String> {
         .unwrap_or(authority_raw)
         .trim();
     if authority.is_empty() {
-        return Err(format!("missing host in healthcheck URL: {url}"));
+        return Err("unsupported_url: healthcheck URL has no host".into());
     }
 
     let path = if path_raw.is_empty() { "/" } else { path_raw };
@@ -381,6 +520,14 @@ fn parse_http_url(url: &str) -> Result<(String, String), String> {
 }
 
 fn normalize_http_authority(authority: &str) -> Result<(String, String), String> {
+    // Userinfo never belongs on the wire and never reaches a message:
+    // `user:pass@host` connects as `host`, the credential stays out of
+    // every line this probe can produce.
+    let authority = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+
     if authority.starts_with('[') {
         if let Some(end_bracket) = authority.find(']') {
             let after = &authority[end_bracket + 1..];
@@ -391,7 +538,7 @@ fn normalize_http_authority(authority: &str) -> Result<(String, String), String>
                 return Ok((authority.to_string(), authority.to_string()));
             }
         }
-        return Err(format!("invalid IPv6 host authority: {authority}"));
+        return Err(format!("unsupported_url: invalid IPv6 host authority: {authority}"));
     }
 
     if authority.contains(':') {
@@ -401,36 +548,85 @@ fn normalize_http_authority(authority: &str) -> Result<(String, String), String>
     }
 }
 
-fn read_http_status_line(stream: &mut TcpStream, url: &str) -> Result<String, String> {
+/// Read the status line, capped at [`MAX_HTTP_RESPONSE_BYTES`]; the body
+/// is never read at all. The raw line stays out of every error: it is
+/// server-supplied bytes.
+fn read_http_status_line(stream: &mut TcpStream) -> Result<String, String> {
     let mut buf = [0u8; MAX_HTTP_RESPONSE_BYTES];
     let bytes_read = stream
         .read(&mut buf)
-        .map_err(|err| format!("reading HTTP probe from {url}: {err}"))?;
+        .map_err(|err| if is_timeout(&err) { "timeout".to_string() } else { "malformed_http: the response could not be read".to_string() })?;
     if bytes_read == 0 {
-        return Err(format!("empty HTTP response from {url}"));
+        return Err("malformed_http: empty response".into());
     }
 
     let text = String::from_utf8_lossy(&buf[..bytes_read]);
-    let first_line = text.lines().next().unwrap_or("").trim();
-    if first_line.is_empty() {
-        return Err(format!("missing HTTP status line from {url}"));
+    match text.lines().next() {
+        Some(line) if !line.trim().is_empty() => Ok(line.to_string()),
+        _ => Err("malformed_http: missing status line".into()),
     }
-    Ok(first_line.to_string())
 }
 
 fn parse_http_status_code(status_line: &str) -> Result<u16, String> {
     let mut parts = status_line.split_whitespace();
     let version = parts.next().unwrap_or("");
     if !version.starts_with("HTTP/") {
-        return Err(format!("invalid HTTP status line: {status_line}"));
+        return Err("malformed_http: status line does not start with HTTP/".into());
     }
 
     let code_str = parts
         .next()
-        .ok_or_else(|| format!("missing HTTP status code: {status_line}"))?;
+        .ok_or("malformed_http: missing HTTP status code")?;
     code_str
         .parse::<u16>()
-        .map_err(|err| format!("invalid HTTP status code {code_str:?}: {err}"))
+        .map_err(|_| "malformed_http: HTTP status code is not a number".to_string())
+}
+
+/// Put the probe command in its own process group so [`reap_group`] can
+/// take the whole tree — the probe and everything it backgrounded — down
+/// with one signal (mirrors the provider teardown in [`crate::env_provider`]).
+#[cfg(unix)]
+fn configure_probe_group(builder: &mut ProcessCommand) {
+    use std::os::unix::process::CommandExt as _;
+    // The `setpgid` runs in the forked child before it execs; the probe
+    // leads its own group from its first instruction.
+    builder.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_probe_group(_builder: &mut ProcessCommand) {}
+
+/// Kill every process still in the probe's group. The probe led its own
+/// group, so the group id is its pid.
+#[cfg(unix)]
+fn reap_group(pid: u32) {
+    // SAFETY: `killpg` with a recorded probe pid; a group that is already
+    // gone answers ESRCH, which is exactly the desired state.
+    unsafe { libc::killpg(pid as libc::c_int, libc::SIGKILL) };
+}
+
+/// Without process-group semantics on this platform, the closest the
+/// standard library reaches is the scheduler's own tree kill.
+#[cfg(not(unix))]
+fn reap_group(pid: u32) {
+    let pid = pid.to_string();
+    let _ = ProcessCommand::new("taskkill")
+        .args(["/PID", &pid, "/T", "/F"])
+        .output();
+}
+
+fn reap_process(child: &mut Child, pid: u32) {
+    reap_group(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn is_timeout(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+}
+
+fn until(stop: Instant) -> Duration {
+    stop.saturating_duration_since(Instant::now())
 }
 
 #[cfg(test)]
@@ -512,7 +708,7 @@ mod tests {
         let slow_cfg = Healthcheck::command("sleep", ["5"]).timeout_secs(1);
         let slow_status = check_health_once(&slow_cfg);
         assert!(!slow_status.healthy);
-        assert!(slow_status.detail.unwrap().contains("timed out"));
+        assert!(slow_status.detail.unwrap().starts_with("timeout"));
     }
 
     #[test]

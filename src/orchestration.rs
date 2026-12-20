@@ -40,7 +40,18 @@ fn run_all(cmds: &[Command], run: &mut Run<'_>) -> Result<Option<String>, String
 /// caller then keeps supervising its child, the default posture).
 pub fn probe(spec: &ServiceSpec) -> Option<ServiceState> {
     let runner = crate::runner::runner()?;
-    Some(status_line(&*runner, spec, None))
+    Some(status_line(&*runner, spec, None, true))
+}
+
+/// Process-state-only answer for "is the unit up" polling
+/// (`Service::wait_for_running`): the same facts as [`probe`] minus the
+/// health probe, so a stalled readiness target can never slow — or
+/// gate — a state poll. Readiness has its own verbs
+/// ([`crate::healthcheck::wait_for_healthy`] and
+/// [`crate::Service::wait_for_healthy`]).
+pub(crate) fn probe_state(spec: &ServiceSpec) -> Option<ServiceState> {
+    let runner = crate::runner::runner()?;
+    Some(status_line(&*runner, spec, None, false))
 }
 
 /// Is the unit installed, right now? The cheap half of [`probe`]: on
@@ -63,7 +74,7 @@ pub fn install(spec: &ServiceSpec, env: &[(String, String)]) -> Result<ServiceSt
     let _lock = ServiceLock::acquire(&spec.data_dir)?;
     let mut exec = crate::io::exec;
     install_with(&*runner, spec, env, &mut exec)?;
-    Ok(status_line(&*runner, spec, None))
+    Ok(status_line(&*runner, spec, None, true))
 }
 
 /// Uninstall: stop, unregister, and take every artifact with the
@@ -78,7 +89,7 @@ pub fn uninstall(spec: &ServiceSpec) -> Result<ServiceState, String> {
     let _lock = ServiceLock::acquire(&spec.data_dir)?;
     let mut exec = crate::io::exec;
     uninstall_with(&*runner, spec, &mut exec)?;
-    Ok(status_line(&*runner, spec, Some("uninstalled".into())))
+    Ok(status_line(&*runner, spec, Some("uninstalled".into()), true))
 }
 
 /// Start or stop the installed service — the caller's manual control over
@@ -91,7 +102,7 @@ pub fn set_running(spec: &ServiceSpec, on: bool) -> Result<ServiceState, String>
     let _lock = ServiceLock::acquire(&spec.data_dir)?;
     let mut exec = crate::io::exec;
     let detail = set_running_with(&*runner, spec, on, &mut exec)?;
-    Ok(status_line(&*runner, spec, detail))
+    Ok(status_line(&*runner, spec, detail, true))
 }
 
 /// Rotate the active service log file if `spec.log_rotation` is configured
@@ -574,6 +585,7 @@ fn status_line(
     runner: &dyn OsServiceRunner,
     spec: &ServiceSpec,
     detail: Option<String>,
+    with_health: bool,
 ) -> ServiceState {
     let unit = match runner.name() {
         "systemd-user" => spec.id.systemd.clone(),
@@ -582,7 +594,7 @@ fn status_line(
     };
     let is_installed = runner.installed(spec);
     let is_up = is_installed && runner.running(spec);
-    let health = match (is_up, spec.healthcheck.as_ref()) {
+    let health = match (is_up && with_health, spec.healthcheck.as_ref()) {
         (true, Some(healthcheck)) => Some(crate::healthcheck::check_health_once(healthcheck)),
         _ => None,
     };
@@ -1309,7 +1321,7 @@ mod tests {
         let rec = Recorder::new();
         install_with(&RunningFakeRunner, &svc_spec, &[], &mut rec.run()).unwrap();
 
-        let state = status_line(&RunningFakeRunner, &svc_spec, None);
+        let state = status_line(&RunningFakeRunner, &svc_spec, None, true);
         assert!(state.installed);
         assert!(state.running);
         let health = state.health.expect("healthcheck should run when up");

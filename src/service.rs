@@ -417,20 +417,22 @@ impl Service {
         orchestration::probe(&self.spec)
     }
 
-    /// Poll [`status`](Self::status) until the OS says the unit is
-    /// running, or the deadline passes. Service managers start units
-    /// asynchronously — a UI that flips a toggle wants to know when the
-    /// green dot is real, not when the command returned.
+    /// Wait for the process/service state only: poll until the OS says
+    /// the unit is running, or the monotonic deadline passes. This never
+    /// runs the configured [`Healthcheck`] — a stalled readiness probe
+    /// cannot hold it up; readiness is [`wait_for_healthy`](Self::wait_for_healthy).
+    /// A zero budget answers after a single state check without probing.
     pub fn wait_for_running(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.status().is_some_and(|state| state.running) {
+            if orchestration::probe_state(&self.spec).is_some_and(|state| state.running) {
                 return true;
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(200).min(remaining));
         }
     }
 
