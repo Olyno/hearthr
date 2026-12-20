@@ -1,8 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::io::{env_to_text, remove_quiet, write_file, write_secret_file};
+use crate::lock::ServiceLock;
 use crate::runner::OsServiceRunner;
 use crate::spec::{Command, ServiceSpec, ServiceState};
+use crate::validate::{self, SpecFileError};
 
 /// The injectable executor every lifecycle core runs through: a borrowed
 /// closure (not `'static`) so a test recorder can log through a local
@@ -47,13 +49,18 @@ pub fn installed(spec: &ServiceSpec) -> bool {
     crate::runner::runner().is_some_and(|r| r.installed(spec))
 }
 
-/// Install: write the launch-environment file (0600, the source of truth
-/// every adapter renders from) and the spec file, render the adapter's
-/// artifacts, register them with the OS. Idempotent — re-running
-/// overwrites this service's own artifact.
+/// Install: refuse anything unfit **before** touching a byte, then
+/// atomically replace the launch-environment file (0600, the source of
+/// truth every adapter renders from), the spec file and the adapter's
+/// artifacts, and register them with the OS. Idempotent — re-running
+/// overwrites this service's own artifact. A registration the OS
+/// refuses rolls the files back: the previous install stands intact
+/// (or, for a fresh install, nothing is left), and the error names the
+/// repair instead of a false success.
 pub fn install(spec: &ServiceSpec, env: &[(String, String)]) -> Result<ServiceState, String> {
     let runner = crate::runner::runner().ok_or("no OS service runner on this machine")?;
     let _gate = lifecycle_gate();
+    let _lock = ServiceLock::acquire(&spec.data_dir)?;
     let mut exec = crate::io::exec;
     install_with(&*runner, spec, env, &mut exec)?;
     Ok(status_line(&*runner, spec, None))
@@ -62,10 +69,13 @@ pub fn install(spec: &ServiceSpec, env: &[(String, String)]) -> Result<ServiceSt
 /// Uninstall: stop, unregister, and take every artifact with the
 /// launch-environment and spec files. The file cleanup runs even when
 /// the OS refuses to unregister — a secret never outlives its
-/// uninstall — and the refusal is what the caller hears.
+/// uninstall — and the refusal is what the caller hears, together with
+/// a non-secret retry record that keeps the retry drivable from the
+/// data dir alone.
 pub fn uninstall(spec: &ServiceSpec) -> Result<ServiceState, String> {
     let runner = crate::runner::runner().ok_or("no OS service runner on this machine")?;
     let _gate = lifecycle_gate();
+    let _lock = ServiceLock::acquire(&spec.data_dir)?;
     let mut exec = crate::io::exec;
     uninstall_with(&*runner, spec, &mut exec)?;
     Ok(status_line(&*runner, spec, Some("uninstalled".into())))
@@ -78,6 +88,7 @@ pub fn uninstall(spec: &ServiceSpec) -> Result<ServiceState, String> {
 pub fn set_running(spec: &ServiceSpec, on: bool) -> Result<ServiceState, String> {
     let runner = crate::runner::runner().ok_or("no OS service runner on this machine")?;
     let _gate = lifecycle_gate();
+    let _lock = ServiceLock::acquire(&spec.data_dir)?;
     let mut exec = crate::io::exec;
     let detail = set_running_with(&*runner, spec, on, &mut exec)?;
     Ok(status_line(&*runner, spec, detail))
@@ -161,9 +172,11 @@ pub fn spawn_with_provider(
 /// user left stopped must not start itself because a value changed; its
 /// files are refreshed either way, so its next start takes the new state.
 ///
-/// One pass at a time: the installed check and the write sit in the same
-/// gate, so a deferred sync can never recreate files an uninstall just
-/// took away (see [`lifecycle_gate`]).
+/// One pass at a time: the gate and the cross-process lock cover the
+/// installed check and the write together, so a deferred sync can never
+/// recreate files an uninstall just took away (see [`lifecycle_gate`]),
+/// and a refused bounce rolls the files back so the running service
+/// keeps the environment it is actually running on.
 pub fn sync_launch_env(
     spec: &ServiceSpec,
     env: &[(String, String)],
@@ -173,6 +186,7 @@ pub fn sync_launch_env(
         return Ok(());
     };
     let _gate = lifecycle_gate();
+    let _lock = ServiceLock::acquire(&spec.data_dir)?;
     if !runner.installed(spec) {
         return Ok(()); // silent no-op: nothing is installed to sync
     }
@@ -202,29 +216,117 @@ pub(crate) fn sync_checked_with(
 
 // --- The injectable cores (test law without an OS to mutate) -------------------
 
+/// The law every mutating pass obeys **before** a single write: the
+/// shared validation (ids, paths, ownership, env grammar, control
+/// characters) and the adapter's own quoting preflight. A refusal here
+/// means the previous state — whatever it was — is still complete,
+/// because nothing of the new one has landed.
+fn preflight(
+    runner: &dyn OsServiceRunner,
+    spec: &ServiceSpec,
+    env: &[(String, String)],
+) -> Result<(), String> {
+    validate::validate_spec(spec)?;
+    validate::validate_env(env)?;
+    // Why the hook sits here and not around the writes: rendering is
+    // pure, so the adapter can hand its verdict before the first
+    // artifact exists — the refusal lands before anything is registered.
+    runner.validate(spec, env).map(Err).unwrap_or(Ok(()))
+}
+
 pub(crate) fn install_with(
     runner: &dyn OsServiceRunner,
     spec: &ServiceSpec,
     env: &[(String, String)],
     run: &mut Run<'_>,
 ) -> Result<(), String> {
+    preflight(runner, spec, env)?;
+    crate::lock::prune_leftovers(&spec.data_dir);
+    let files = runner.install_files(spec, env);
+    let prior = Prior::capture(spec, &files);
+    if let Err(err) = write_install_files(spec, env, &files) {
+        return Err(prior.rollback(&format!("{err}; the install could not write its files"), spec));
+    }
+    if let Err(err) = rotate_logs(spec) {
+        return Err(prior.rollback(&format!("{err}; the install stopped at log rotation"), spec));
+    }
+    if let Err(err) = run_all(&runner.install_cmds(spec), run) {
+        return Err(prior.rollback(&format!("{err}; the manager refused the registration"), spec));
+    }
+    Ok(())
+}
+
+/// The writes an install or sync owes, in order: the 0600 launch
+/// environment, the spec record, the adapter's artifacts. Each one
+/// lands atomically.
+fn write_install_files(
+    spec: &ServiceSpec,
+    env: &[(String, String)],
+    files: &[crate::spec::ServiceFile],
+) -> Result<(), String> {
     write_secret_file(&spec.env_file, &env_to_text(env))?;
     write_spec(spec)?;
-    let files = runner.install_files(spec, env);
-    // The preflight gate: rendering is pure, so a refusal lands before
-    // any artifact is written and before the OS is asked to register
-    // anything. It sits here because install_files answers with files,
-    // not with a Result — the hook carries the verdict its signature
-    // cannot.
-    if let Some(refusal) = runner.validate(spec, env) {
-        return Err(refusal);
-    }
     for file in files {
-        write_file(&file)?;
+        write_file(file)?;
     }
-    rotate_logs(spec)?;
-    run_all(&runner.install_cmds(spec), run)?;
     Ok(())
+}
+
+/// What the install is replacing, remembered so a refusal can undo
+/// itself: for every file the pass overwrites, its previous bytes (or
+/// that it did not exist), with the secrecy the writer owes it.
+struct Prior {
+    entries: Vec<(PathBuf, Option<String>, bool)>,
+}
+
+impl Prior {
+    fn capture(spec: &ServiceSpec, files: &[crate::spec::ServiceFile]) -> Prior {
+        let mut entries = vec![
+            read_prior(&spec.env_file, true),
+            read_prior(&spec_file(spec), true),
+        ];
+        entries.extend(files.iter().map(|f| read_prior(&f.path, f.secret)));
+        Prior { entries }
+    }
+
+    /// Put every captured file back the way it was (atomically, again).
+    /// On success the answer is the caller's repair sentence: the
+    /// previous install restored, or the fresh install left clean.
+    fn rollback(&self, cause: &str, spec: &ServiceSpec) -> String {
+        let had_previous = self.entries.iter().any(|(_, prev, _)| prev.is_some());
+        let restore_err = self.entries.iter().try_fold((), |(), (path, prev, secret)| {
+            match prev {
+                Some(text) if *secret => write_secret_file(path, text),
+                Some(text) => write_file(&crate::spec::ServiceFile {
+                    path: path.clone(),
+                    contents: text.clone(),
+                    secret: false,
+                }),
+                None => remove_quiet(path),
+            }
+        });
+        match restore_err {
+            Ok(()) if had_previous => format!(
+                "{cause}; the previous install was restored intact — it keeps running \
+                 as it was, retry the install when the cause is gone"
+            ),
+            Ok(()) => format!(
+                "{cause}; nothing of this refused install was kept — fix the cause \
+                 (see above) and install again"
+            ),
+            Err(err) => format!(
+                "{cause}; and the previous files could not be restored ({err}) — repair: \
+                 run `hearthr uninstall --data-dir {}` (it erases credentials even when \
+                 the manager refuses), then install again",
+                spec.data_dir.display()
+            ),
+        }
+    }
+}
+
+fn read_prior(path: &Path, secret: bool) -> (PathBuf, Option<String>, bool) {
+    let prev = std::fs::read_to_string(path).ok();
+    (path.to_path_buf(), prev, secret)
 }
 
 pub(crate) fn uninstall_with(
@@ -232,6 +334,10 @@ pub(crate) fn uninstall_with(
     spec: &ServiceSpec,
     run: &mut Run<'_>,
 ) -> Result<(), String> {
+    // The cleanup paths and the unregister commands both derive from the
+    // spec, so the shared validation guards them before anything runs.
+    validate::validate_spec(spec)?;
+    crate::lock::prune_leftovers(&spec.data_dir);
     // The cleanup law: the launch environment is erased even when the OS
     // refuses to unregister (a dead manager, a task locked by the
     // scheduler) — a secret never outlives its uninstall. A service the
@@ -250,9 +356,51 @@ pub(crate) fn uninstall_with(
             file_err.get_or_insert(e);
         }
     }
+    let record = retry_file(spec);
+    if cmd_err.is_none() {
+        if let Err(e) = remove_quiet(&record) {
+            file_err.get_or_insert(e);
+        }
+    }
     // Prefer the file error: a leftover secret is the worse half of a
-    // half-finished uninstall.
-    file_err.or(cmd_err).map(Err).unwrap_or(Ok(()))
+    // half-finished uninstall. A refusal keeps the retry alive on disk:
+    // the record carries the spec (which holds no secret — the launch
+    // environment is erased above), so any later process holding only
+    // the data dir can rehydrate and finish the uninstall cleanly.
+    match (file_err, cmd_err) {
+        (Some(err), None) => Err(err),
+        (Some(file_err), Some(cmd_err)) => {
+            let note = keep_retry_record(spec, &record);
+            Err(format!(
+                "{file_err}; the manager also refused: {cmd_err}{note}"
+            ))
+        }
+        (None, Some(cmd_err)) => {
+            let note = keep_retry_record(spec, &record);
+            Err(format!(
+                "{cmd_err}; every trace of the launch environment is erased and a \
+                 non-secret retry record is kept{note} — retry the uninstall"
+            ))
+        }
+        (None, None) => Ok(()),
+    }
+}
+
+/// Write (or refresh) the retry record; the note both refusal messages
+/// carry. A record that cannot be written is said out loud — a retry
+/// the next process cannot see is no retry path.
+fn keep_retry_record(spec: &ServiceSpec, record: &Path) -> String {
+    match write_retry_record(spec) {
+        Ok(()) => format!(" at {}", record.display()),
+        Err(err) => format!(" (and the retry record itself failed to land: {err})"),
+    }
+}
+
+fn write_retry_record(spec: &ServiceSpec) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(spec).map_err(|e| format!("serializing spec: {e}"))?;
+    // 0600 like every file in the service root: the record is non-secret
+    // by construction, but the root's privacy law has no exceptions.
+    write_secret_file(&retry_file(spec), &(json + "\n"))
 }
 
 pub(crate) fn set_running_with(
@@ -261,6 +409,7 @@ pub(crate) fn set_running_with(
     on: bool,
     run: &mut Run<'_>,
 ) -> Result<Option<String>, String> {
+    validate::validate_spec(spec)?;
     if on {
         rotate_logs(spec)?;
     }
@@ -279,13 +428,23 @@ pub(crate) fn sync_with(
     restart: bool,
     run: &mut Run<'_>,
 ) -> Result<(), String> {
-    write_secret_file(&spec.env_file, &env_to_text(env))?;
-    for file in runner.install_files(spec, env) {
-        write_file(&file)?;
+    preflight(runner, spec, env)?;
+    crate::lock::prune_leftovers(&spec.data_dir);
+    let files = runner.install_files(spec, env);
+    let prior = Prior::capture(spec, &files);
+    if let Err(err) = write_install_files(spec, env, &files) {
+        return Err(prior.rollback(&format!("{err}; the sync could not write its files"), spec));
     }
     if restart {
-        rotate_logs(spec)?;
-        run_all(&runner.restart_cmds(spec), run)?;
+        if let Err(err) = rotate_logs(spec).and_then(|_| {
+            run_all(&runner.restart_cmds(spec), run)?;
+            Ok(())
+        }) {
+            return Err(prior.rollback(
+                &format!("{err}; the service could not be bounced onto the new environment"),
+                spec,
+            ));
+        }
     }
     Ok(())
 }
@@ -318,7 +477,10 @@ fn status_line(
 
 /// The one-pass-at-a-time law: without the gate a deferred sync could
 /// recreate files an uninstall had just taken away, and a concurrent
-/// install could race a bounce. Every mutating lifecycle verb takes it.
+/// install could race a bounce. Every mutating lifecycle verb takes it,
+/// and each one takes the cross-process lock beside it — threads share
+/// this gate, separate processes share the lock file (see
+/// [`crate::lock`]).
 fn lifecycle_gate() -> parking_lot::MutexGuard<'static, ()> {
     static GATE: parking_lot::Mutex<()> = parking_lot::const_mutex(());
     GATE.lock()
@@ -329,27 +491,78 @@ fn lifecycle_gate() -> parking_lot::MutexGuard<'static, ()> {
 /// The spec file's name beside the env file: a re-render needs the full
 /// spec (binary, args, env drop list) without parsing the OS's own unit
 /// syntax back out.
+const SPEC_FILE_NAME: &str = "hearthr-service.json";
+
+/// The retry record's name: left behind when the manager refused to
+/// unregister, so a later process holding only the data dir can
+/// rehydrate the spec and finish the uninstall. It carries the spec and
+/// nothing else — the launch environment is erased in the same pass.
+const RETRY_FILE_NAME: &str = "hearthr-retry-uninstall.json";
+
 pub(crate) fn spec_file(spec: &ServiceSpec) -> std::path::PathBuf {
-    spec.data_dir.join("hearthr-service.json")
+    spec.data_dir.join(SPEC_FILE_NAME)
+}
+
+pub(crate) fn retry_file(spec: &ServiceSpec) -> std::path::PathBuf {
+    spec.data_dir.join(RETRY_FILE_NAME)
 }
 
 /// Record what the install ran with, so a later process (a daemon
 /// instance, a repair pass) can re-render the artifacts without the
-/// caller holding the original spec.
+/// caller holding the original spec. The record is written atomically
+/// and stays owner-private like everything else in the service root.
 pub(crate) fn write_spec(spec: &ServiceSpec) -> Result<(), String> {
-    let dir = spec.data_dir.as_path();
-    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let json = serde_json::to_string_pretty(spec).map_err(|e| format!("serializing spec: {e}"))?;
-    std::fs::write(spec_file(spec), json + "\n")
-        .map_err(|e| format!("writing {}: {e}", spec_file(spec).display()))
+    write_secret_file(&spec_file(spec), &(json + "\n"))
 }
 
-/// The spec of the live install, when the artifacts are on disk. Reads
-/// the JSON the install wrote — never the unit file, which is the OS's
-/// format to parse.
+/// The spec of the live install, typed for the three answers a reload
+/// can give: *missing* (nothing was ever installed here, or the last
+/// uninstall finished), *unreadable* (the file is there, the OS refuses
+/// it), *corrupt* (bytes are there, a spec is not). When the primary
+/// spec file is missing, the retry record a refused unregister left
+/// behind answers instead — it carries the same spec, so the retry
+/// needs only the data dir. Reads the JSON the install wrote — never
+/// the unit file, which is the OS's format to parse.
+pub fn load_spec(data_dir: &Path) -> Result<ServiceSpec, SpecFileError> {
+    let path = data_dir.join(SPEC_FILE_NAME);
+    let (text, read_from) = match std::fs::read_to_string(&path) {
+        Ok(text) => (text, path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let record = data_dir.join(RETRY_FILE_NAME);
+            return match std::fs::read_to_string(&record) {
+                Ok(text) => parse_spec(text, record),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Err(SpecFileError::Missing { path })
+                }
+                Err(err) => Err(SpecFileError::Unreadable {
+                    path: record,
+                    reason: err.to_string(),
+                }),
+            };
+        }
+        Err(err) => {
+            return Err(SpecFileError::Unreadable {
+                path,
+                reason: err.to_string(),
+            })
+        }
+    };
+    parse_spec(text, read_from)
+}
+
+fn parse_spec(text: String, path: PathBuf) -> Result<ServiceSpec, SpecFileError> {
+    serde_json::from_str(&text).map_err(|err| SpecFileError::Corrupt {
+        path,
+        reason: err.to_string(),
+    })
+}
+
+/// The spec of the live install, when the artifacts are on disk — the
+/// yes/no projection of [`load_spec`] for callers that do not branch on
+/// why a reload failed.
 pub fn read_spec(data_dir: &Path) -> Option<ServiceSpec> {
-    let text = std::fs::read_to_string(data_dir.join("hearthr-service.json")).ok()?;
-    serde_json::from_str(&text).ok()
+    load_spec(data_dir).ok()
 }
 
 #[cfg(test)]
@@ -606,6 +819,159 @@ mod tests {
         let rec = Recorder::failing("enable");
         let err = install_with(&FakeRunner, &spec, &[], &mut rec.run()).unwrap_err();
         assert!(err.contains("fakectl enable"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_reinstall_restores_the_previous_launch_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path());
+        let rec = Recorder::new();
+        install_with(
+            &FakeRunner,
+            &spec,
+            &[("TOKEN".into(), "alpha".into())],
+            &mut rec.run(),
+        )
+        .unwrap();
+        let angry = Recorder::failing("enable");
+        let err = install_with(
+            &FakeRunner,
+            &spec,
+            &[("TOKEN".into(), "beta".into())],
+            &mut angry.run(),
+        )
+        .unwrap_err();
+        assert!(err.contains("restored intact"), "{err}");
+        let env_text = std::fs::read_to_string(&spec.env_file).unwrap();
+        assert!(env_text.contains("TOKEN=\"alpha\""), "{env_text}");
+        assert!(!env_text.contains("beta"), "{env_text}");
+        assert!(spec.data_dir.join("fake.unit").is_file());
+        assert_eq!(read_spec(&spec.data_dir).unwrap(), spec);
+    }
+
+    #[test]
+    fn a_refused_fresh_install_keeps_no_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path());
+        let angry = Recorder::failing("enable");
+        let err = install_with(
+            &FakeRunner,
+            &spec,
+            &[("TOKEN".into(), "s3cr3t".into())],
+            &mut angry.run(),
+        )
+        .unwrap_err();
+        assert!(err.contains("nothing of this refused install"), "{err}");
+        assert!(!spec.env_file.exists(), "a refused install left the secret");
+        assert!(!spec_file(&spec).exists());
+        assert!(!spec.data_dir.join("fake.unit").exists());
+    }
+
+    #[test]
+    fn validation_refuses_a_forged_env_line_before_any_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path());
+        let rec = Recorder::new();
+        let err = install_with(
+            &FakeRunner,
+            &spec,
+            &[("TOKEN".into(), "x\nFORGED=installed-by-injection".into())],
+            &mut rec.run(),
+        )
+        .unwrap_err();
+        assert!(err.contains("control character"), "{err}");
+        assert!(!spec.env_file.exists(), "the refusal wrote the env file");
+        assert!(rec.seen().is_empty(), "the OS was asked anyway");
+    }
+
+    #[test]
+    fn a_refused_bounce_restores_the_environment_the_service_runs_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path());
+        let rec = Recorder::new();
+        install_with(
+            &FakeRunner,
+            &spec,
+            &[("TOKEN".into(), "alpha".into())],
+            &mut rec.run(),
+        )
+        .unwrap();
+        let angry = Recorder::failing("restart");
+        let err = sync_with(
+            &FakeRunner,
+            &spec,
+            &[("TOKEN".into(), "beta".into())],
+            true,
+            &mut angry.run(),
+        )
+        .unwrap_err();
+        assert!(err.contains("restored intact"), "{err}");
+        let env_text = std::fs::read_to_string(&spec.env_file).unwrap();
+        assert!(env_text.contains("TOKEN=\"alpha\""), "{env_text}");
+        assert!(!env_text.contains("beta"), "{env_text}");
+    }
+
+    #[test]
+    fn a_refused_unregister_leaves_a_non_secret_retry_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path());
+        let rec = Recorder::new();
+        install_with(
+            &FakeRunner,
+            &spec,
+            &[("TOKEN".into(), "s3cr3t".into())],
+            &mut rec.run(),
+        )
+        .unwrap();
+        let angry = Recorder::failing("disable");
+        let err = uninstall_with(&StrictUninstallRunner, &spec, &mut angry.run()).unwrap_err();
+        assert!(err.contains("retry the uninstall"), "{err}");
+        assert!(!spec.env_file.exists());
+        assert!(!spec_file(&spec).exists());
+        let record = retry_file(&spec);
+        let record_text = std::fs::read_to_string(&record).unwrap();
+        assert!(record_text.contains("mydoor.service"), "{record_text}");
+        assert!(!record_text.contains("s3cr3t"), "the record must be non-secret");
+        // The record keeps the data dir drivable, and the retry finishes
+        // the job and takes the record with it.
+        assert_eq!(read_spec(&spec.data_dir).unwrap(), spec);
+        uninstall_with(&StrictUninstallRunner, &spec, &mut Recorder::new().run()).unwrap();
+        assert!(!record.exists(), "a clean uninstall kept the retry record");
+    }
+
+    #[test]
+    fn load_spec_answers_missing_and_corrupt_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = crate::orchestration::load_spec(dir.path()).unwrap_err();
+        assert!(matches!(err, SpecFileError::Missing { .. }), "{err}");
+        std::fs::write(dir.path().join("hearthr-service.json"), "{not json").unwrap();
+        let err = crate::orchestration::load_spec(dir.path()).unwrap_err();
+        assert!(matches!(err, SpecFileError::Corrupt { .. }), "{err}");
+        assert!(err.to_string().contains("repair"), "the refusal names the repair");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn load_spec_calls_a_refused_read_unreadable_not_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let uid = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u32>().ok())
+            })
+            .unwrap_or(0);
+        if uid == 0 {
+            return; // root reads anything; the mode trick proves nothing there.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hearthr-service.json");
+        std::fs::write(&path, "{}\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = crate::orchestration::load_spec(dir.path()).unwrap_err();
+        assert!(matches!(err, SpecFileError::Unreadable { .. }), "{err}");
     }
 
     #[test]

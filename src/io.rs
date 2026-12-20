@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::spec::{Command, ServiceFile};
 
@@ -30,50 +30,130 @@ pub fn exec(cmd: &Command) -> Result<String, String> {
 
 // --- The files on disk -------------------------------------------------------
 
-/// Write one install file. `secret` files get owner-only mode on unix;
-/// the other platforms take the plain write, whose access control is the
-/// directory the file sits in.
+/// Write one install file. Every replacement lands through an atomic
+/// rename, so an interrupted write leaves the previous file standing
+/// under its old bytes, never a truncated mix. `secret` files get
+/// owner-only mode on unix; the other platforms take the plain write,
+/// whose access control is the directory the file sits in.
 pub(crate) fn write_file(file: &ServiceFile) -> Result<(), String> {
     if file.secret {
         return write_secret_file(&file.path, &file.contents);
     }
-    std::fs::create_dir_all(file.path.parent().unwrap_or(Path::new(".")))
-        .map_err(|e| format!("creating {}: {e}", file.path.display()))?;
-    std::fs::write(&file.path, &file.contents)
-        .map_err(|e| format!("writing {}: {e}", file.path.display()))
+    ensure_replaceable(&file.path)?;
+    let dir = file.path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    stage_and_rename(&file.path, file.contents.as_bytes(), false)
 }
 
-/// Write a file that must only be readable by its owner. Unix creates it
-/// with mode 0600 and re-asserts the mode on an existing file (a reinstall
-/// must not inherit a looser one).
+/// Write a file that must only be readable by its owner, replacing any
+/// previous one atomically. Unix stages it at mode 0600 (the staged file
+/// is born private, so no window opens where a fresh secret is world
+/// readable) and re-asserts the mode on the rename target's directory so
+/// a reinstall must not inherit a looser one.
 #[cfg(unix)]
 pub(crate) fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("opening {}: {e}", path.display()))?;
-    // An existing file keeps its old mode through `.mode()`; set it again
-    // so the 0600 law is about the file, not about how it was born.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-    file.write_all(contents.as_bytes())
-        .map_err(|e| format!("writing {}: {e}", path.display()))
+    ensure_private_dir(path.parent().unwrap_or(Path::new(".")))?;
+    ensure_replaceable(path)?;
+    stage_and_rename(path, contents.as_bytes(), true)
 }
 
 /// The non-unix write: secrecy is the data directory's own ACL (per-user
-/// by construction on Windows).
+/// by construction on Windows). The staged rename is kept — an
+/// interrupted write must not truncate the working file either.
 #[cfg(not(unix))]
 pub(crate) fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    std::fs::write(path, contents).map_err(|e| format!("writing {}: {e}", path.display()))
+    ensure_replaceable(path)?;
+    stage_and_rename(path, contents.as_bytes(), false)
+}
+
+/// Refuse to write through a symlink that is already sitting at the
+/// target: following it would plant a secret (or an artifact) wherever
+/// the link points, outside the service's owned files.
+pub(crate) fn ensure_replaceable(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to replace a symlink: {} (remove it if it is truly yours)",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Create `dir` (and parents) and put it at owner-only mode: a directory
+/// holding the launch environment, the spec file and the retry record is
+/// 0700, enforced not documented.
+#[cfg(unix)]
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod {}: {e}", dir.display()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))
+}
+
+/// The one replacement primitive: write a hidden staged file beside the
+/// target and rename it over the target. A crash between the two leaves
+/// the old target whole and a `.staged-` leftover (collected under the
+/// service lock); no crash leaves a half-written secret.
+fn stage_and_rename(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(not(unix))]
+    let _ = secret;
+    let staged = staged_sibling(path);
+    let result = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|e| format!("creating {}: {e}", staged.display()))?;
+        use std::io::Write;
+        #[cfg(unix)]
+        if secret {
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {e}", staged.display()))?;
+        }
+        file.write_all(bytes)
+            .map_err(|e| format!("writing {}: {e}", staged.display()))?;
+        // An existing rename target keeps its old mode; the secret law
+        // is about the file, not about how it was born.
+        #[cfg(unix)]
+        if secret {
+            drop(file);
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {e}", staged.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        std::fs::remove_file(&staged).ok();
+        return Err(err);
+    }
+    match std::fs::rename(&staged, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            std::fs::remove_file(&staged).ok();
+            Err(format!("renaming onto {}: {e}", path.display()))
+        }
+    }
+}
+
+/// A hidden staged file name that cannot collide between passes.
+fn staged_sibling(path: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "hearthr".into());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unique = format!(".staged-{name}-{:x}-{:x}", std::process::id(), seq);
+    path.parent().unwrap_or(Path::new(".")).join(unique)
 }
 
 /// Remove a file, shrugging at "it was never there": an uninstall of a

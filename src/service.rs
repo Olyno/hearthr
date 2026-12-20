@@ -38,6 +38,7 @@ use crate::healthcheck::{self, HealthStatus, Healthcheck};
 use crate::log_rotation::LogRotation;
 use crate::orchestration;
 use crate::spec::{ServiceSpec, ServiceState, UnitId};
+use crate::validate::SpecFileError;
 
 /// Anything the lifecycle verbs will accept as a launch environment.
 /// `&[("KEY", "value")]` and `vec![(k.to_string(), v.to_string())]`
@@ -306,14 +307,21 @@ impl Service {
     }
 
     /// Rehydrate a handle from the spec file a previous install left in
-    /// `data_dir`. Lets a second command of the same app drive the
+    /// `data_dir` (or from the retry record a refused unregister left in
+    /// its place). Lets a second command of the same app drive the
     /// service the first one installed without carrying the spec
-    /// through its own arguments.
+    /// through its own arguments. A corrupt record answers loudly,
+    /// never as a silent absence.
     pub fn load(data_dir: impl Into<PathBuf>) -> Result<Service, String> {
         let data_dir = data_dir.into();
-        orchestration::read_spec(&data_dir)
+        orchestration::load_spec(&data_dir)
             .map(|spec| Service { spec })
-            .ok_or_else(|| format!("no hearthr spec file in {data_dir:?}"))
+            .map_err(|err| match err {
+                SpecFileError::Missing { .. } => {
+                    format!("no hearthr spec file in {data_dir:?}")
+                }
+                other => other.to_string(),
+            })
     }
 
     /// The canonical explicit spec this handle drives — pass it to any

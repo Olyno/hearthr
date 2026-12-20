@@ -82,12 +82,14 @@ pub mod env_provider;
 pub mod healthcheck;
 mod io;
 pub mod launchd;
+mod lock;
 pub mod log_rotation;
 mod orchestration;
 mod runner;
 pub mod service;
 mod spec;
 pub mod systemd;
+pub mod validate;
 pub mod windows;
 
 pub use env_provider::{
@@ -102,9 +104,11 @@ pub use log_rotation::{
     list_log_files, read_log_tail, rotate_log, rotated_log_path, LogRotation, RotatingWriter,
 };
 pub use orchestration::{
-    install, installed, probe, read_logs, read_spec, redacted_provider_env, resolve_provider_env,
-    rotate_logs, set_running, spawn_with_provider, sync_launch_env, uninstall,
+    install, installed, load_spec, probe, read_logs, read_spec, redacted_provider_env,
+    resolve_provider_env, rotate_logs, set_running, spawn_with_provider, sync_launch_env,
+    uninstall,
 };
 pub use runner::{detect, detect_os, OsServiceRunner};
 pub use service::{IntoEnvPairs, Service, ServiceBuilder};
 pub use spec::{Command, ServiceFile, ServiceSpec, ServiceState, UnitId};
+pub use validate::SpecFileError;
