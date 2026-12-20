@@ -459,6 +459,12 @@ impl Service {
         orchestration::rotate_logs(&self.spec)
     }
 
+    /// Rotate the service's active log file **now**, whatever its size: the
+    /// deliberate operator rotation (see [`orchestration::rotate_logs_now`]).
+    pub fn rotate_logs_now(&self) -> Result<bool, String> {
+        orchestration::rotate_logs_now(&self.spec)
+    }
+
     /// Read up to the last `tail_lines` lines from the service's log files.
     pub fn read_logs(&self, tail_lines: usize) -> Result<Vec<String>, String> {
         orchestration::read_logs(&self.spec, tail_lines)

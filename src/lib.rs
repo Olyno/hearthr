@@ -92,6 +92,7 @@ pub mod healthcheck;
 mod io;
 pub mod launchd;
 mod lock;
+mod log_pump;
 pub mod log_rotation;
 mod orchestration;
 mod runner;
@@ -110,12 +111,13 @@ pub use healthcheck::{
 };
 pub use io::exec;
 pub use log_rotation::{
-    list_log_files, read_log_tail, rotate_log, rotated_log_path, LogRotation, RotatingWriter,
+    list_log_files, read_log_tail, rotate_log, rotate_log_now, rotated_log_path, LogRotation,
+    RotatingWriter, MAX_LINE_BYTES, TRUNCATION_MARKER,
 };
 pub use orchestration::{
     install, installed, launch_service, load_spec, probe, read_logs, read_spec,
-    redacted_provider_env, resolve_launcher, resolve_provider_env, rotate_logs, set_running,
-    spawn_with_provider, sync_launch_env, uninstall, LAUNCHER_ENV_VAR,
+    redacted_provider_env, resolve_launcher, resolve_provider_env, rotate_logs, rotate_logs_now,
+    set_running, spawn_with_provider, sync_launch_env, uninstall, LAUNCHER_ENV_VAR,
 };
 pub use runner::{detect, detect_os, OsServiceRunner};
 pub use service::{IntoEnvPairs, Service, ServiceBuilder};

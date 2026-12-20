@@ -273,7 +273,10 @@ fn execute_logs(args: LogsArgs) -> Result<(), String> {
     let data_dir = resolve_target_dir(args.name.as_deref(), args.data_dir)?;
     let service = Service::load(data_dir)?;
     if args.rotate {
-        let rotated = service.rotate_logs()?;
+        // `--rotate` is the operator asking for rotation now, not a size
+        // threshold to evaluate; a live writer re-attaches to the fresh
+        // active file before its next write.
+        let rotated = service.rotate_logs_now()?;
         if rotated {
             eprintln!("rotated {}", service.spec().log_path().display());
         }

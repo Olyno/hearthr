@@ -106,11 +106,36 @@ pub fn set_running(spec: &ServiceSpec, on: bool) -> Result<ServiceState, String>
 }
 
 /// Rotate the active service log file if `spec.log_rotation` is configured
-/// and the file has reached `max_bytes`.
+/// and the file has reached `max_bytes` — the size-gated hygiene pass the
+/// install runs; see [`rotate_logs_now`] for the deliberate operator verb.
 pub fn rotate_logs(spec: &ServiceSpec) -> Result<bool, String> {
-    let Some(ref rotation) = spec.log_rotation else {
+    let Some(rotation) = &spec.log_rotation else {
         return Ok(false);
     };
+    let log_file = active_log_file(spec)?;
+    crate::log_rotation::rotate_log(&log_file, rotation)
+}
+
+/// Rotate the active service log file **now**, whatever its size, when
+/// `spec.log_rotation` is configured and the active file holds something:
+/// the rotation an operator asks for is rotation asked. Answers `Ok(false)`
+/// only when there is nothing to rotate (no policy, a disabled policy, a
+/// missing or empty active file).
+///
+/// A live writer coordinates at write time: the launcher's
+/// [`RotatingWriter`](crate::RotatingWriter) re-stats the active path before
+/// every write, so the app's next record lands in the fresh active file and
+/// nothing keeps writing invisibly into the archive just renamed away.
+pub fn rotate_logs_now(spec: &ServiceSpec) -> Result<bool, String> {
+    let Some(rotation) = &spec.log_rotation else {
+        return Ok(false);
+    };
+    let log_file = active_log_file(spec)?;
+    crate::log_rotation::rotate_log_now(&log_file, rotation)
+}
+
+/// Resolve the active log path and make sure its directory exists.
+fn active_log_file(spec: &ServiceSpec) -> Result<std::path::PathBuf, String> {
     let log_file = spec.log_path();
     if let Some(parent) = log_file.parent() {
         if !parent.as_os_str().is_empty() {
@@ -118,7 +143,7 @@ pub fn rotate_logs(spec: &ServiceSpec) -> Result<bool, String> {
                 .map_err(|err| format!("creating {}: {err}", parent.display()))?;
         }
     }
-    crate::log_rotation::rotate_log(&log_file, rotation)
+    Ok(log_file)
 }
 
 /// Read up to the last `tail_lines` lines from the service's log files.
@@ -189,7 +214,16 @@ pub fn spawn_with_provider(
 /// the launcher's own output. On Windows the spec's drop filter applies
 /// to them exactly as it does to the static pairs.
 ///
-/// On unix the launcher process becomes the app through `exec`: the OS
+/// When `log_rotation` is configured the app's output rides the writer
+/// instead of the manager's blind redirect: the launcher spawns the app with
+/// both output streams piped, pumps every line through the service's
+/// [`RotatingWriter`](crate::RotatingWriter) — so a sustained stream rotates
+/// at the threshold while the app keeps running — and forwards the
+/// manager's stop signals to the app for the whole ride. Without a rotation
+/// policy the posture is exactly what it always was.
+///
+/// On unix the launcher process becomes the app through `exec` (no rotation
+/// configured): the OS
 /// manager's pid, its signals, and its tracking all see the app itself,
 /// byte for byte as with a direct launch. There is no exec on Windows,
 /// so the app is waited on as a child and its exit code answered (the
@@ -215,6 +249,9 @@ pub fn launch_service(spec: &ServiceSpec) -> Result<i32, String> {
             continue;
         }
         command.env(key, value);
+    }
+    if spec.log_rotation.is_some() {
+        return crate::log_pump::spawn_and_log(spec, command);
     }
     launch_process(command, &spec.binary)
 }

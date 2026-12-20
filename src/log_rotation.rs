@@ -1,8 +1,24 @@
-//! Bounded log rotation and log tail reading in pure `std`.
+//! Bounded log rotation and bounded log tail reading in pure `std`.
+//!
+//! Two halves share one policy ([`LogRotation`]):
+//!
+//! - The rotation half ([`rotate_log`], [`rotate_log_now`], [`RotatingWriter`])
+//!   keeps the active log under `max_bytes` with at most `max_files` numbered
+//!   archives rolling forward. A [`RotatingWriter`] re-stats the active path
+//!   before every write, so a file rotated, removed, or truncated underneath
+//!   it — by [`rotate_log_now`] from another process, for instance — sends the
+//!   next record into whatever file the active path names now, never into an
+//!   archive already renamed away.
+//! - The read half ([`read_log_tail`]) returns retained complete lines
+//!   oldest-to-newest and never allocates after anything larger than the
+//!   request: it reads backwards from each file's end and stops once the
+//!   requested count is fully delimited, and every retained line longer than
+//!   [`MAX_LINE_BYTES`] comes back truncated with [`TRUNCATION_MARKER`]
+//!   appended. A line the writer has not terminated with a newline yet is not
+//!   a complete line: the trailing partial line is never returned.
 
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +28,17 @@ pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Default number of rotated archive files retained.
 pub const DEFAULT_MAX_FILES: u32 = 5;
+
+/// Hard cap on one retained line in a tail read (64 KiB). A longer line is
+/// cut at a UTF-8 boundary and [`TRUNCATION_MARKER`] is appended, so a tail
+/// read can never allocate after the length of the longest line on disk.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Marker appended to a retained line that [`MAX_LINE_BYTES`] cut short.
+pub const TRUNCATION_MARKER: &str = "...[truncated]";
+
+/// Backward read granularity of a tail read.
+const TAIL_CHUNK: usize = 32 * 1024;
 
 fn default_max_bytes() -> u64 {
     DEFAULT_MAX_BYTES
@@ -92,6 +119,34 @@ pub fn rotate_log(path: &Path, config: &LogRotation) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Rotate `path` now under the same archive shift and retention as
+/// [`rotate_log`], whatever the active file's size: the deliberate rotation
+/// an operator asks for.
+///
+/// Returns `Ok(false)` when there is nothing to rotate — a disabled policy
+/// (`max_bytes == 0`), a missing active file, or an empty one. A live
+/// [`RotatingWriter`] coordinates with this call at write time: it re-stats
+/// the active path before each write, so its next record lands in the fresh
+/// active file, not in the archive that was just renamed away.
+pub fn rotate_log_now(path: &Path, config: &LogRotation) -> Result<bool, String> {
+    if config.max_bytes == 0 {
+        return Ok(false);
+    }
+
+    let metadata = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("stat {}: {err}", path.display())),
+    };
+
+    if metadata.len() == 0 {
+        return Ok(false);
+    }
+
+    perform_rotation(path, config.max_files)?;
+    Ok(true)
+}
+
 fn perform_rotation(path: &Path, max_files: u32) -> Result<(), String> {
     if max_files == 0 {
         File::create(path).map_err(|err| format!("truncating {}: {err}", path.display()))?;
@@ -147,7 +202,16 @@ pub fn list_log_files(path: &Path, max_files: u32) -> Vec<PathBuf> {
     files
 }
 
-/// Read up to the last `tail_lines` lines across the active log and its rotated archives.
+/// Read up to the last `tail_lines` complete lines across the active log and
+/// its rotated archives, oldest-to-newest.
+///
+/// Allocation is bounded by the request, never by file size: each file is
+/// scanned backwards from its end and read stops as soon as the requested
+/// line count is fully delimited. A retained line longer than
+/// [`MAX_LINE_BYTES`] comes back cut at a UTF-8 boundary with
+/// [`TRUNCATION_MARKER`] appended. A trailing line the writer has not
+/// terminated with a newline is not complete and is not returned. A missing
+/// log file reads as an empty `Ok(Vec::new())`.
 pub fn read_log_tail(
     path: &Path,
     max_files: u32,
@@ -183,34 +247,122 @@ pub fn read_log_tail(
     Ok(result)
 }
 
+/// The last `limit` complete lines of one file, oldest-to-newest, read
+/// backward from the end.
+///
+/// The read window grows from EOF until either `limit + 1` line terminators
+/// sit inside it (every retained line is then fully delimited), the file
+/// start is reached, or the request-proportional budget
+/// `(limit + 1) * (MAX_LINE_BYTES + 1)` bytes is spent — whichever comes
+/// first. A line the window cannot fully bound is oversize by construction
+/// and is retained truncated with [`TRUNCATION_MARKER`]; a line whose head
+/// would be left outside the window is not complete and is dropped.
 fn read_file_tail_lines(path: &Path, limit: usize) -> Result<Vec<String>, String> {
-    let file = File::open(path).map_err(|err| format!("opening {}: {err}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut ring: VecDeque<String> = VecDeque::with_capacity(limit.min(1024));
-    let mut raw_buf = Vec::new();
-
-    loop {
-        raw_buf.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut raw_buf)
-            .map_err(|err| format!("reading {}: {err}", path.display()))?;
-        if bytes_read == 0 {
-            break;
-        }
-
-        let line = String::from_utf8_lossy(&raw_buf)
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        if ring.len() == limit {
-            ring.pop_front();
-        }
-        ring.push_back(line);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(path).map_err(|err| format!("opening {}: {err}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|err| format!("stat {}: {err}", path.display()))?
+        .len();
+    if len == 0 {
+        return Ok(Vec::new());
     }
 
-    Ok(ring.into_iter().collect())
+    let budget = ((limit as u64 + 1) * (MAX_LINE_BYTES as u64 + 1)).min(len);
+    let mut window: Vec<u8> = Vec::new();
+    let mut pos = len;
+    let mut reached_start = false;
+    while (window.len() as u64) < budget && !reached_start {
+        let want = TAIL_CHUNK
+            .min((budget - window.len() as u64) as usize)
+            .min(pos as usize);
+        if want == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; want];
+        file.seek(SeekFrom::Start(pos - want as u64))
+            .map_err(|err| format!("seeking {}: {err}", path.display()))?;
+        file.read_exact(&mut chunk)
+            .map_err(|err| format!("reading {}: {err}", path.display()))?;
+        // Collected back-to-front from EOF; one reverse at the end restores order.
+        window.extend(chunk.iter().rev());
+        pos -= want as u64;
+        if pos == 0 {
+            reached_start = true;
+        }
+    }
+    window.reverse();
+
+    // Everything past the final terminator at EOF is a partial line: the
+    // writer has not completed it, so it is not returned.
+    let body_end = match window.last() {
+        Some(&b'\n') => Some(window.len()),
+        _ => window.iter().rposition(|byte| *byte == b'\n').map(|at| at + 1),
+    };
+    let Some(body_end) = body_end else {
+        return Ok(Vec::new());
+    };
+
+    let ends: Vec<usize> = window[..body_end]
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .map(|(at, _)| at)
+        .collect();
+    // Without the file start, the first newline inside the window cannot
+    // bound a line whose head is known — that candidate stays dropped.
+    let known = if reached_start {
+        ends.len()
+    } else {
+        ends.len().saturating_sub(1)
+    };
+    let take = known.min(limit);
+    if take == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut lines = Vec::with_capacity(take);
+    for slot in (ends.len() - take)..ends.len() {
+        let term = ends[slot];
+        let begin = if reached_start && slot == 0 {
+            0
+        } else {
+            ends[slot - 1] + 1
+        };
+        let mut content = &window[begin..term];
+        if content.last() == Some(&b'\r') {
+            content = &content[..content.len() - 1];
+        }
+        lines.push(line_from_bytes(content));
+    }
+    Ok(lines)
+}
+
+/// One retained line: lossy-decoded, truncated at [`MAX_LINE_BYTES`] bytes
+/// (a UTF-8 boundary) with [`TRUNCATION_MARKER`] when oversize.
+fn line_from_bytes(content: &[u8]) -> String {
+    if content.len() <= MAX_LINE_BYTES {
+        return String::from_utf8_lossy(content).into_owned();
+    }
+    let mut cut = MAX_LINE_BYTES;
+    // Walk back to a UTF-8 lead byte: a continuation byte is `10xxxxxx`.
+    while cut > 0 && (content[cut] & 0xC0) == 0x80 {
+        cut -= 1;
+    }
+    let mut line = String::from_utf8_lossy(&content[..cut]).into_owned();
+    line.push_str(TRUNCATION_MARKER);
+    line
 }
 
 /// Append-only writer that enforces bounded [`LogRotation`] on every write.
+///
+/// The writer re-stats the active path before each write and re-attaches to
+/// whatever file that path names now: an external rotation (another process
+/// calling [`rotate_log_now`] or [`rotate_log`]), a removal, or an in-place
+/// truncation never leaves this writer appending invisibly into a
+/// renamed-away archive.
 pub struct RotatingWriter {
     path: PathBuf,
     config: LogRotation,
@@ -245,11 +397,57 @@ impl RotatingWriter {
 
     /// Rotate the active file now if it has reached `max_bytes`.
     pub fn rotate_if_needed(&mut self) -> Result<bool, String> {
+        self.sync_handle().map_err(|err| err.to_string())?;
         if self.config.max_bytes == 0 || self.current_bytes < self.config.max_bytes {
             return Ok(false);
         }
         self.rotate_now()?;
         Ok(true)
+    }
+
+    /// Make the held handle point at the file the active path names right
+    /// now: reopen when the path was renamed away, removed, or cannot be
+    /// stat'd at all, and adopt the on-disk length when it is still the same
+    /// file (which covers an external truncate-in-place). A stat the OS
+    /// refuses for reasons other than absence (an unwritable directory, for
+    /// instance) tries a reopen and fails the write when the reopen fails
+    /// too, leaving the handle intact so the next write can recover once
+    /// the directory is restored.
+    fn sync_handle(&mut self) -> std::io::Result<()> {
+        if self.file.is_none() {
+            return self.reopen_now();
+        }
+        match std::fs::metadata(&self.path) {
+            Ok(path_meta) => {
+                let handle_meta = self
+                    .file
+                    .as_ref()
+                    .expect("checked above")
+                    .metadata()
+                    .map_err(|err| {
+                        std::io::Error::other(format!("stat {}: {err}", self.path.display()))
+                    })?;
+                if same_file(&path_meta, &handle_meta) {
+                    self.current_bytes = handle_meta.len();
+                    return Ok(());
+                }
+                self.reopen_now()
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => self.reopen_now(),
+            Err(err) => self
+                .reopen_now()
+                .map_err(|reopen_err| std::io::Error::other(format!(
+                    "checking {}: {err}; reopening: {reopen_err}",
+                    self.path.display()
+                ))),
+        }
+    }
+
+    fn reopen_now(&mut self) -> std::io::Result<()> {
+        let (file, len) = open_append(&self.path).map_err(std::io::Error::other)?;
+        self.file = Some(file);
+        self.current_bytes = len;
+        Ok(())
     }
 
     fn rotate_now(&mut self) -> Result<(), String> {
@@ -266,6 +464,7 @@ impl RotatingWriter {
 
 impl Write for RotatingWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sync_handle()?;
         let incoming = buf.len() as u64;
         if self.config.max_bytes > 0
             && self.current_bytes > 0
@@ -289,6 +488,27 @@ impl Write for RotatingWriter {
             None => Ok(()),
         }
     }
+}
+
+/// Does the file at the active path and the handle the writer holds name
+/// the same file? Identity on platforms that expose one; last-resort size
+/// and mtime agreement elsewhere.
+#[cfg(unix)]
+fn same_file(path_meta: &std::fs::Metadata, handle_meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path_meta.dev() == handle_meta.dev() && path_meta.ino() == handle_meta.ino()
+}
+
+#[cfg(all(not(unix), windows))]
+fn same_file(path_meta: &std::fs::Metadata, handle_meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    path_meta.volume_serial_number() == handle_meta.volume_serial_number()
+        && path_meta.file_index() == handle_meta.file_index()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file(path_meta: &std::fs::Metadata, handle_meta: &std::fs::Metadata) -> bool {
+    path_meta.len() == handle_meta.len() && path_meta.modified().ok() == handle_meta.modified().ok()
 }
 
 fn open_append(path: &Path) -> Result<(File, u64), String> {
@@ -359,6 +579,33 @@ mod tests {
     }
 
     #[test]
+    fn rotate_log_now_rotates_below_the_threshold_but_never_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("svc.log");
+        let policy = LogRotation::new(1024, 2);
+
+        // Nothing on disk yet: nothing to rotate.
+        assert!(!rotate_log_now(&active, &policy).unwrap());
+
+        std::fs::write(&active, "small").unwrap();
+        assert!(rotate_log_now(&active, &policy).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(rotated_log_path(&active, 1)).unwrap(),
+            "small"
+        );
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "");
+
+        // An empty active file is not an event worth archiving.
+        assert!(!rotate_log_now(&active, &policy).unwrap());
+
+        // A disabled policy rotates nothing at all.
+        let off = LogRotation::new(0, 2);
+        std::fs::write(&active, "kept").unwrap();
+        assert!(!rotate_log_now(&active, &off).unwrap());
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "kept");
+    }
+
+    #[test]
     fn rotating_writer_rolls_and_tail_reads_across_archives() {
         let dir = tempfile::tempdir().unwrap();
         let active = dir.path().join("app.log");
@@ -375,5 +622,116 @@ mod tests {
 
         let tail = read_log_tail(&active, policy.max_files, 3).unwrap();
         assert_eq!(tail, vec!["line-01", "line-02", "line-03"]);
+    }
+
+    #[test]
+    fn tail_read_drops_the_unterminated_trailing_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("app.log");
+        std::fs::write(&active, "one\ntwo\nhalf-finished").unwrap();
+
+        let tail = read_log_tail(&active, 0, 10).unwrap();
+        assert_eq!(tail, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn tail_read_truncates_an_oversize_line_with_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("app.log");
+        let huge = "x".repeat(MAX_LINE_BYTES * 3);
+        std::fs::write(&active, format!("before\n{huge}\nafter\n")).unwrap();
+
+        let tail = read_log_tail(&active, 3, 10).unwrap();
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[0], "before");
+        assert_eq!(tail[2], "after");
+        assert_eq!(tail[1].len(), MAX_LINE_BYTES + TRUNCATION_MARKER.len());
+        assert!(tail[1].ends_with(TRUNCATION_MARKER));
+
+        // A smaller request reads no more window than it needs to answer.
+        let last = read_log_tail(&active, 3, 1).unwrap();
+        assert_eq!(last, vec!["after"]);
+    }
+
+    #[test]
+    fn writer_reopens_after_an_external_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("app.log");
+        let policy = LogRotation::new(4096, 2);
+
+        let mut writer = RotatingWriter::open(&active, policy.clone()).unwrap();
+        writeln!(writer, "kept").unwrap();
+
+        assert!(rotate_log_now(&active, &policy).unwrap());
+        writeln!(writer, "after-rotation").unwrap();
+        writer.flush().unwrap();
+
+        // The new record followed the active path, not the renamed archive.
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "after-rotation\n");
+        assert_eq!(
+            std::fs::read_to_string(rotated_log_path(&active, 1)).unwrap(),
+            "kept\n"
+        );
+    }
+
+    #[test]
+    fn writer_adopts_an_external_truncate_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("app.log");
+        let policy = LogRotation::new(64, 0);
+
+        let mut writer = RotatingWriter::open(&active, policy).unwrap();
+        writeln!(writer, "old-generation").unwrap();
+
+        // max_files == 0 rotations truncate the active file in place.
+        assert!(rotate_log_now(&active, &LogRotation::new(64, 0)).unwrap());
+        writeln!(writer, "new-generation").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&active).unwrap(),
+            "new-generation\n"
+        );
+        assert!(!rotated_log_path(&active, 1).exists());
+    }
+
+    #[test]
+    fn writer_recreates_the_file_after_external_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("app.log");
+        let policy = LogRotation::new(4096, 1);
+
+        let mut writer = RotatingWriter::open(&active, policy).unwrap();
+        writeln!(writer, "gone").unwrap();
+        std::fs::remove_file(&active).unwrap();
+
+        writeln!(writer, "rebuilt").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "rebuilt\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_recovers_after_the_log_dir_refuses_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let active = logs.join("app.log");
+        let policy = LogRotation::new(4096, 1);
+
+        let mut writer = RotatingWriter::open(&active, policy.clone()).unwrap();
+        writeln!(writer, "before").unwrap();
+
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(writer.write_all(b"lost\n").is_err());
+
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        writeln!(writer, "after").unwrap();
+        writer.flush().unwrap();
+
+        let tail = read_log_tail(&active, policy.max_files, 10).unwrap();
+        assert_eq!(tail, vec!["before", "after"]);
     }
 }
