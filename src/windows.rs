@@ -109,7 +109,7 @@ impl OsServiceRunner for WindowsTaskRunner {
                 return Some(format!("log path carries % or a quote: {log_str}"));
             }
         }
-        for word in spec.windows_exec() {
+        for word in spec.windows_launch() {
             if word.contains('"') {
                 return Some(format!("exec word carries a quote: {word}"));
             }
@@ -222,8 +222,11 @@ impl WindowsTaskRunner {
     }
 }
 
-/// The wrapper: `@echo off`, one quoted `set` per pair, then the binary
-/// with every argument quoted. Values and words ride inside double
+/// The wrapper: `@echo off`, one quoted `set` per (filtered) static
+/// pair, then the start's command — the app with every argument quoted,
+/// or (with an env provider configured) the launcher, which fetches the
+/// fresh values and spawns the app with them in memory, so the wrapper
+/// never carries one. Values and words ride inside double
 /// quotes, where cmd keeps metacharacters literal (`set "NAME=VALUE"` is
 /// the injection-safe form: the line ends at the value's own closing
 /// quote, not at the first `&`; an unquoted `x&whoami` arg is not). The
@@ -234,11 +237,11 @@ fn wrapper_cmd(spec: &ServiceSpec, env: &[(String, String)]) -> String {
     for (key, value) in env {
         out.push_str(&format!("set \"{}={}\" \r\n", key, value));
     }
-    // Every exec word is one quoted word — the binary path (APPDATA
+    // Every exec word is one quoted word — the program path (APPDATA
     // paths carry spaces by construction) and every argument, so no
     // metacharacter in a value can reach cmd as grammar.
     let cmd_line = spec
-        .windows_exec()
+        .windows_launch()
         .into_iter()
         .map(|arg| format!("\"{arg}\""))
         .collect::<Vec<_>>()
@@ -335,6 +338,7 @@ mod tests {
             healthcheck: None,
             log_rotation: None,
             env_provider_cmd: None,
+            launcher: None,
         }
     }
 
@@ -587,5 +591,42 @@ mod tests {
         assert!(!wrapper.contains("PROVIDER_SECRET"));
         assert!(!xml.contains("leaked-value"));
         assert!(!xml.contains("PROVIDER_SECRET"));
+    }
+
+    #[test]
+    fn a_provider_routes_the_wrapper_through_the_launcher() {
+        let data = Path::new("C:\\Users\\me\\AppData\\Roaming\\my door");
+        let runner = WindowsTaskRunner;
+        let mut svc_spec = spec(data);
+        svc_spec.env_provider_cmd = Some(crate::env_provider::EnvProviderCmd::new(
+            "C:\\tools\\lease tool.exe",
+            Vec::<String>::new(),
+        ));
+        svc_spec.launcher = Some(PathBuf::from("C:\\Users\\me\\bin\\my app hearthr.exe"));
+
+        assert!(
+            runner.validate(&svc_spec, &[]).is_none(),
+            "space-bearing launcher words are clean cmd words"
+        );
+        let wrapper = &runner.install_files(&svc_spec, &[])[0].contents;
+        assert!(
+            wrapper
+                .contains("\"C:\\Users\\me\\bin\\my app hearthr.exe\" \"run\" \"--data-dir\" \"C:\\Users\\me\\AppData\\Roaming\\my door\""),
+            "every launcher word quoted, spaces and all: {wrapper}"
+        );
+        assert!(
+            !wrapper.contains("mydoor.exe"),
+            "the app is the launcher's to spawn, not the wrapper's"
+        );
+        assert!(
+            !wrapper.contains("lease tool"),
+            "the provider command is the spec file's, not the wrapper's"
+        );
+
+        let plain = runner.install_files(&spec(data), &[])[0].contents.clone();
+        assert!(
+            plain.contains("mydoor.exe") && !plain.contains("\"run\""),
+            "no provider: the wrapper execs the app directly"
+        );
     }
 }

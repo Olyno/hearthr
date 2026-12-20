@@ -165,6 +165,71 @@ pub fn spawn_with_provider(
     )
 }
 
+/// Launch the service's app with a fresh provider lease, in memory: run
+/// `spec.env_provider_cmd`, then start the app's argv with the resolved
+/// values layered over the inherited environment. This is what an
+/// installed artifact drives on every start (`hearthr run --data-dir
+/// <dir>` answers exactly this verb), and what a library caller whose
+/// own binary is the launcher calls.
+///
+/// The static launch environment is inherited (each OS manager injects
+/// it at the start of the launcher); the provider's pairs ride as
+/// in-memory `env` entries on the app only — never into argv, a file, or
+/// the launcher's own output. On Windows the spec's drop filter applies
+/// to them exactly as it does to the static pairs.
+///
+/// On unix the launcher process becomes the app through `exec`: the OS
+/// manager's pid, its signals, and its tracking all see the app itself,
+/// byte for byte as with a direct launch. There is no exec on Windows,
+/// so the app is waited on as a child and its exit code answered (the
+/// unix answer is always the `Err` of a launch that never happened —
+/// a successful exec does not return).
+pub fn launch_service(spec: &ServiceSpec) -> Result<i32, String> {
+    validate::validate_spec(spec)?;
+    let leased = match spec.env_provider_cmd.as_ref() {
+        Some(cmd) => crate::env_provider::fetch_env_pairs(cmd)?,
+        None => crate::env_provider::ResolvedEnv::from_pairs(Vec::new()),
+    };
+
+    let mut exec_words = if cfg!(windows) {
+        spec.windows_exec()
+    } else {
+        spec.unix_exec()
+    };
+    let args = exec_words.split_off(1);
+    let mut command = std::process::Command::new(&spec.binary);
+    command.args(&args);
+    for (key, value) in leased.pairs() {
+        if cfg!(windows) && spec.windows_env_drop.iter().any(|drop| drop == key) {
+            continue;
+        }
+        command.env(key, value);
+    }
+    launch_process(command, &spec.binary)
+}
+
+#[cfg(unix)]
+fn launch_process(mut command: std::process::Command, binary: &Path) -> Result<i32, String> {
+    use std::os::unix::process::CommandExt as _;
+    // `exec` returns only on failure: on success the app IS this
+    // process — the pid the manager tracks and the signal it sends.
+    let err = command.exec();
+    Err(format!("launching {}: {err}", binary.display()))
+}
+
+#[cfg(not(unix))]
+fn launch_process(mut command: std::process::Command, binary: &Path) -> Result<i32, String> {
+    // No exec verb on this platform: stand as the app's parent and
+    // reflect its exit code, so the scheduler's own failure policy sees
+    // what the service actually did.
+    let status = command
+        .spawn()
+        .map_err(|err| format!("launching {}: {err}", binary.display()))?
+        .wait()
+        .map_err(|err| format!("waiting for {}: {err}", binary.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
 /// The launch environment changed (a rotated bearer, an added secret):
 /// re-render the files and — only when the service is actually up and the
 /// caller allows the bounce — restart it, so a change lands within one
@@ -216,11 +281,35 @@ pub(crate) fn sync_checked_with(
 
 // --- The injectable cores (test law without an OS to mutate) -------------------
 
+/// The environment variable naming the per-user launcher binary when a
+/// caller wants to pin one (a library install pointing at a stable copy
+/// of a launcher-capable executable). Absent it, the installing
+/// executable stands in — see [`resolve_launcher`].
+pub const LAUNCHER_ENV_VAR: &str = "HEARTHR_LAUNCHER";
+
+/// Resolve the per-user launcher for a fresh install: the pinned
+/// [`LAUNCHER_ENV_VAR`] when set, else the current executable — unless
+/// this process runs from a cargo context, where the exe is a build
+/// directory a rebuild empties, which is exactly the moving target no
+/// service artifact may name. `None` answers "caller must name one".
+pub fn resolve_launcher() -> Option<PathBuf> {
+    if let Some(pinned) = std::env::var_os(LAUNCHER_ENV_VAR) {
+        if !pinned.is_empty() {
+            return Some(PathBuf::from(pinned));
+        }
+    }
+    if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+        return None;
+    }
+    std::env::current_exe().ok()
+}
+
 /// The law every mutating pass obeys **before** a single write: the
 /// shared validation (ids, paths, ownership, env grammar, control
-/// characters) and the adapter's own quoting preflight. A refusal here
-/// means the previous state — whatever it was — is still complete,
-/// because nothing of the new one has landed.
+/// characters), the launcher availability a configured provider depends
+/// on, and the adapter's own quoting preflight. A refusal here means the
+/// previous state — whatever it was — is still complete, because nothing
+/// of the new one has landed.
 fn preflight(
     runner: &dyn OsServiceRunner,
     spec: &ServiceSpec,
@@ -228,10 +317,42 @@ fn preflight(
 ) -> Result<(), String> {
     validate::validate_spec(spec)?;
     validate::validate_env(env)?;
+    if spec.env_provider_cmd.is_some() {
+        require_launcher(spec)?;
+    }
     // Why the hook sits here and not around the writes: rendering is
     // pure, so the adapter can hand its verdict before the first
     // artifact exists — the refusal lands before anything is registered.
     runner.validate(spec, env).map(Err).unwrap_or(Ok(()))
+}
+
+/// A configured provider fetches its credential on every service start
+/// through the launcher binary; an install that cannot name one would
+/// register a unit whose credential never arrives. The refusal says
+/// exactly what to hand it.
+fn require_launcher(spec: &ServiceSpec) -> Result<(), String> {
+    let launcher = spec.launcher.as_ref().ok_or_else(|| {
+        format!(
+            "an env provider fetches the launch credential on every start, so the \
+             service needs a stable per-user launcher binary: set the {LAUNCHER_ENV_VAR} \
+             environment variable (or the spec's launcher field) to an executable that \
+             answers `run --data-dir <dir>` — the hearthr CLI does — and install again"
+        )
+    })?;
+    if !launcher.is_absolute() {
+        return Err(format!(
+            "the service launcher must be an absolute path the OS manager can resolve: {launcher:?}"
+        ));
+    }
+    if !launcher.is_file() {
+        return Err(format!(
+            "the service launcher does not exist yet: {} — put the launcher there \
+             (a stable per-user copy of the hearthr CLI or an app binary embedding \
+             hearthr::launch_service) and install again",
+            launcher.display()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn install_with(
@@ -590,6 +711,7 @@ mod tests {
             healthcheck: None,
             log_rotation: None,
             env_provider_cmd: None,
+            launcher: None,
         }
     }
 

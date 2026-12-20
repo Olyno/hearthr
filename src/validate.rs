@@ -169,6 +169,9 @@ fn validate_ids(spec: &ServiceSpec) -> Result<(), String> {
 fn validate_exec_words(spec: &ServiceSpec) -> Result<(), String> {
     reject_control("display name", &spec.display_name)?;
     reject_control_path("binary path", &spec.binary)?;
+    if let Some(launcher) = &spec.launcher {
+        reject_control_path("launcher path", launcher)?;
+    }
     for word in spec.args.iter().chain(&spec.unix_args).chain(&spec.windows_args) {
         reject_control("exec word", word)?;
     }
@@ -314,6 +317,7 @@ mod tests {
             healthcheck: None,
             log_rotation: None,
             env_provider_cmd: None,
+            launcher: None,
         }
     }
 

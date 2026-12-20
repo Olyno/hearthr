@@ -85,6 +85,7 @@ pub struct ServiceBuilder {
     healthcheck: Option<Healthcheck>,
     log_rotation: Option<LogRotation>,
     env_provider_cmd: Option<EnvProviderCmd>,
+    launcher: Option<PathBuf>,
 }
 
 impl ServiceBuilder {
@@ -210,6 +211,17 @@ impl ServiceBuilder {
         self
     }
 
+    /// Pin the per-user launcher binary an installed service starts on
+    /// every run (the executable that answers `run --data-dir <dir>` —
+    /// the hearthr CLI, or this app's own binary once it embeds
+    /// [`crate::launch_service`]). Left unset, [`crate::resolve_launcher`]
+    /// stands in: the pinned [`crate::LAUNCHER_ENV_VAR`] when set, else
+    /// the installing executable (outside a cargo context).
+    pub fn launcher(mut self, path: impl Into<PathBuf>) -> ServiceBuilder {
+        self.launcher = Some(path.into());
+        self
+    }
+
     /// Validate, derive, and materialise the data directory. The
     /// secret-free [`Service`] that comes back can be cloned, stored,
     /// or serialised through its [`spec`](Service::spec).
@@ -279,6 +291,7 @@ impl ServiceBuilder {
                 healthcheck: self.healthcheck,
                 log_rotation: self.log_rotation,
                 env_provider_cmd: self.env_provider_cmd,
+                launcher: self.launcher.or_else(orchestration::resolve_launcher),
             },
         })
     }

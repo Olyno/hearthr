@@ -117,6 +117,7 @@ mod tests {
             healthcheck: None,
             log_rotation: None,
             env_provider_cmd: None,
+            launcher: None,
         }
     }
 

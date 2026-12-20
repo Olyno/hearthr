@@ -194,17 +194,20 @@ impl OsServiceRunner for LaunchAgentRunner {
     }
 }
 
-/// The LaunchAgent plist: label, the service's own argv (no shell string
-/// — each argument is one `<string>` node, XML-escaped only), the launch
-/// environment in the `EnvironmentVariables` dict of this `0600` file,
-/// run-at-login plus keep-alive, and a throttle so the crash-restart
-/// respawn cannot spin the CPU — a crash loop runs at most one restart
-/// every `ThrottleInterval` seconds. stderr goes to a log file in the
-/// data dir: a daemon nobody reads from must still tell someone why it
-/// died, and launchd has no terminal to tell them in.
+/// The LaunchAgent plist: label, what every start runs — the service's
+/// own argv, or (with an env provider configured) the launcher, which
+/// fetches the fresh values and execs the app with them in memory, so
+/// the plist never carries one (no shell string — each word is one
+/// `<string>` node, XML-escaped only) — the static launch environment in
+/// the `EnvironmentVariables` dict of this `0600` file, run-at-login plus
+/// keep-alive, and a throttle so the crash-restart respawn cannot spin
+/// the CPU — a crash loop runs at most one restart every
+/// `ThrottleInterval` seconds. stderr goes to a log file in the data
+/// dir: a daemon nobody reads from must still tell someone why it died,
+/// and launchd has no terminal to tell them in.
 fn plist_file(spec: &ServiceSpec, env: &[(String, String)]) -> String {
     let args = spec
-        .unix_exec()
+        .unix_launch()
         .into_iter()
         .map(|arg| format!("        <string>{}</string>", xml_escape(&arg)))
         .collect::<Vec<_>>()
@@ -303,6 +306,7 @@ mod tests {
             healthcheck: None,
             log_rotation: None,
             env_provider_cmd: None,
+            launcher: None,
         }
     }
 
@@ -460,5 +464,40 @@ mod tests {
         assert!(plist.contains("mydoor.log"));
         assert!(!plist.contains("leaked-value"));
         assert!(!plist.contains("PROVIDER_SECRET"));
+    }
+
+    #[test]
+    fn a_provider_routes_the_program_arguments_through_the_launcher() {
+        let home = Path::new("/Users/me");
+        let runner = LaunchAgentRunner::at(home, 501);
+        let mut svc_spec = spec(home);
+        svc_spec.env_provider_cmd = Some(crate::env_provider::EnvProviderCmd::new(
+            "/usr/local/bin/lease tool",
+            Vec::<String>::new(),
+        ));
+        svc_spec.launcher = Some(home.join(".local/bin/my bin/hearthr"));
+
+        let plist = &runner.install_files(&svc_spec, &[])[0].contents;
+        assert!(
+            plist.contains("<string>run</string>\n        <string>--data-dir</string>"),
+            "the job starts the launcher, which fetches afresh each run"
+        );
+        assert!(
+            plist.contains(&format!(
+                "<string>{}</string>",
+                svc_spec.launcher.as_ref().unwrap().display()
+            )),
+            "the launcher is the program the job names: {plist}"
+        );
+        assert!(
+            !plist.contains("lease tool"),
+            "the provider command is the spec file's, not the plist's"
+        );
+
+        let plain = runner.install_files(&spec(home), &[])[0].contents.clone();
+        assert!(
+            !plain.contains("<string>run</string>") && plain.contains("--no-keystore"),
+            "no provider: the plist still names the app directly"
+        );
     }
 }

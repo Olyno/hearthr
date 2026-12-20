@@ -206,14 +206,18 @@ impl OsServiceRunner for SystemdUserRunner {
     }
 }
 
-/// The unit text: the service's own command line, with the launch
-/// environment read from the 0600 EnvironmentFile at every start,
-/// systemd's own keep-alive (`Restart=on-failure`) backing the OS runner,
-/// and a start-rate ceiling behind it: a process that crash-loops is
-/// stopped after ten restarts in an hour instead of spinning forever.
+/// The unit text: what the service's own start runs — the app's command
+/// line directly, or (with an env provider configured) the launcher,
+/// which fetches the fresh values from the provider and execs the app
+/// with them in memory on every start, so no credential is ever baked
+/// into this file. The static launch environment rides the 0600
+/// EnvironmentFile, systemd's own keep-alive (`Restart=on-failure`)
+/// backs the OS runner, and a start-rate ceiling bounds the loop: a
+/// process that crash-loops is stopped after ten restarts in an hour
+/// instead of spinning forever.
 fn unit_file(spec: &ServiceSpec) -> String {
     let exec = spec
-        .unix_exec()
+        .unix_launch()
         .into_iter()
         .map(|arg| systemd_quote(&arg))
         .collect::<Vec<_>>()
@@ -318,6 +322,7 @@ mod tests {
             healthcheck: None,
             log_rotation: None,
             env_provider_cmd: None,
+            launcher: None,
         }
     }
 
@@ -536,5 +541,69 @@ mod tests {
         assert!(unit.contains("mydoor.log"));
         assert!(!unit.contains("leaked-value"));
         assert!(!unit.contains("PROVIDER_SECRET"));
+    }
+
+    #[test]
+    fn a_provider_routes_the_unit_through_the_launcher_on_every_start() {
+        let home = Path::new("/fake-home");
+        let runner = SystemdUserRunner::at(home);
+        let mut svc_spec = spec(home);
+        svc_spec.env_provider_cmd =
+            Some(crate::env_provider::EnvProviderCmd::new("/bin/lease-tool", Vec::<String>::new()));
+        svc_spec.launcher = Some(home.join(".local/bin/hearthr"));
+
+        let unit = &runner.install_files(&svc_spec, &[])[0].contents;
+        let exec = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .unwrap();
+        assert!(
+            exec.contains("hearthr run --data-dir"),
+            "the unit names the launcher, which fetches afresh each start: {exec}"
+        );
+        assert!(
+            !exec.contains("mydoor"),
+            "the app itself is the launcher's to exec, not the unit's: {exec}"
+        );
+        assert!(
+            !unit.contains("lease-tool"),
+            "the provider command is the spec file's, not the unit's: {unit}"
+        );
+
+        // Without a provider the unit stays the direct launch it always was.
+        let plain = runner.install_files(&spec(home), &[])[0].contents.clone();
+        let plain_exec = plain
+            .lines()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .unwrap();
+        assert!(
+            plain_exec.contains("mydoor") && !plain_exec.contains("hearthr run"),
+            "no provider, no launcher indirection: {plain_exec}"
+        );
+    }
+
+    #[test]
+    fn a_space_bearing_data_dir_is_one_quoted_launcher_word() {
+        let home = Path::new("/fake-home");
+        let mut svc_spec = spec(home);
+        svc_spec.data_dir = home.join("my service data");
+        svc_spec.env_provider_cmd = Some(crate::env_provider::EnvProviderCmd::new(
+            "/bin/lease tool",
+            Vec::<String>::new(),
+        ));
+        svc_spec.launcher = Some(home.join("my bin/hearthr"));
+
+        let unit = SystemdUserRunner::at(home).install_files(&svc_spec, &[])[0]
+            .contents
+            .clone();
+        let exec = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .unwrap();
+        assert!(
+            exec.contains("\"/fake-home/my bin/hearthr\"")
+                && exec.contains("\"/fake-home/my service data\""),
+            "every space-bearing launcher word is one quoted token: {exec}"
+        );
     }
 }

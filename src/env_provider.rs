@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::process::{Child, Command as ProcessCommand, ExitStatus, Stdio};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,16 @@ pub const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 10;
 /// Constant placeholder used wherever a secret value is redacted.
 pub const REDACTED_VALUE: &str = "<redacted>";
 
+/// Hard ceiling on bytes read from one of a provider's output pipes. A
+/// provider that talks past this is killed, not parsed: a runaway (or
+/// hostile) producer cannot make the launcher grow without bound.
+pub const MAX_PROVIDER_OUTPUT_BYTES: usize = 64 * 1024;
+
 const POLL_SLEEP_MS: u64 = 10;
+/// Grace a provider's pipes get to close after it exited. A descendant
+/// that inherited the pipes and never closes them holds the launcher
+/// hostage otherwise — past this grace the group is reaped.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(2_000);
 
 fn default_provider_timeout_secs() -> u64 {
     DEFAULT_PROVIDER_TIMEOUT_SECS
@@ -164,65 +174,206 @@ pub fn merge_env_pairs(
 
 /// Execute `cmd` directly (without a shell) and parse its stdout into [`ResolvedEnv`].
 ///
-/// Secret values are never logged or included in error messages.
+/// The provider runs in its own process group. Its runtime is bounded by
+/// `timeout_secs` and both of its output pipes are capped at
+/// [`MAX_PROVIDER_OUTPUT_BYTES`]; a provider that overruns either is
+/// killed and its whole group is reaped, so no helper outlives the call.
+///
+/// Secret values are never logged or included in error messages, and the
+/// provider's own stderr is drained and discarded — raw provider
+/// diagnostics never ride a returned error back to a caller's log.
 pub fn fetch_env_pairs(cmd: &EnvProviderCmd) -> Result<ResolvedEnv, String> {
     if cmd.program.trim().is_empty() {
         return Err("env provider program is empty".into());
     }
 
-    let mut child = ProcessCommand::new(&cmd.program)
+    let mut builder = ProcessCommand::new(&cmd.program);
+    builder
         .args(&cmd.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_provider_group(&mut builder);
+
+    let mut child = builder
         .spawn()
         .map_err(|err| format!("spawning env provider {}: {err}", cmd.program))?;
+    let pid = child.id();
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let (out_tx, out_rx) = channel();
+    let (err_tx, err_rx) = channel();
+    spawn_pipe_reader(child.stdout.take(), out_tx);
+    spawn_pipe_reader(child.stderr.take(), err_tx);
+
     let timeout = Duration::from_secs(cmd.timeout_secs.max(1));
     let deadline = Instant::now() + timeout;
-
-    std::thread::scope(|scope| {
-        let out_handle = scope.spawn(move || read_pipe_bytes(stdout));
-        let err_handle = scope.spawn(move || read_pipe_bytes(stderr));
-
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(exit)) => break Ok(exit),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(format!("env provider {} timed out", cmd.program));
-                    }
-                    std::thread::sleep(Duration::from_millis(POLL_SLEEP_MS));
-                }
-                Err(err) => break Err(format!("waiting for env provider {}: {err}", cmd.program)),
-            }
-        };
-
-        let out_bytes = out_handle.join().unwrap_or_default();
-        let err_bytes = err_handle.join().unwrap_or_default();
-
-        let exit = status?;
-        if !exit.success() {
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            let detail = err_text.trim();
-            if detail.is_empty() {
-                return Err(format!("env provider {} exited {exit}", cmd.program));
-            }
-            return Err(format!(
-                "env provider {} exited {exit}: {detail}",
-                cmd.program
-            ));
+    match fetch_attempt(&mut child, &out_rx, &err_rx, deadline, &cmd.program) {
+        (true, Ok(pairs)) => Ok(ResolvedEnv { pairs }),
+        // The provider itself is gone; only its group can still be
+        // holding on. Every failure reaps it, so a refused launch never
+        // leaves a helper behind.
+        (true, Err(reason)) => {
+            reap_group(pid);
+            Err(reason)
         }
+        (false, Err(reason)) => {
+            reap_process(&mut child, pid);
+            Err(reason)
+        }
+        (false, Ok(_)) => unreachable!("an unfinished provider produces no pairs"),
+    }
+}
 
-        let out_text = String::from_utf8(out_bytes)
-            .map_err(|_| format!("env provider {} produced non-UTF-8 output", cmd.program))?;
-        let pairs = parse_env_output(&out_text)?;
-        Ok(ResolvedEnv { pairs })
-    })
+/// Poll the provider to its exit, then collect both capped pipes. The
+/// flag answers whether the provider itself exited (only its group can
+/// still be alive) — it selects which reap the caller owes.
+fn fetch_attempt(
+    child: &mut Child,
+    out_rx: &Receiver<PipeRead>,
+    err_rx: &Receiver<PipeRead>,
+    deadline: Instant,
+    program: &str,
+) -> (bool, Result<Vec<(String, String)>, String>) {
+    let exit: ExitStatus = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return (false, Err(format!("env provider {program} timed out")));
+                }
+                std::thread::sleep(Duration::from_millis(POLL_SLEEP_MS));
+            }
+            Err(err) => {
+                return (
+                    false,
+                    Err(format!("waiting for env provider {program}: {err}")),
+                )
+            }
+        }
+    };
+
+    let stdout = match drain_pipe(out_rx, "stdout", program) {
+        Ok(bytes) => bytes,
+        Err(reason) => return (true, Err(reason)),
+    };
+    // The provider's own words are read only to keep its stderr pipe
+    // from blocking it; they are dropped unread here, never rendered
+    // into an error.
+    if let Err(reason) = drain_pipe(err_rx, "stderr", program) {
+        return (true, Err(reason));
+    }
+
+    if !exit.success() {
+        let code = exit
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| format!("{}", exit));
+        return (
+            true,
+            Err(format!("env provider {program} exited {code}")),
+        );
+    }
+
+    let Ok(text) = String::from_utf8(stdout) else {
+        return (
+            true,
+            Err(format!("env provider {program} produced non-UTF-8 output")),
+        );
+    };
+    (true, parse_env_output(&text))
+}
+
+enum PipeRead {
+    Bytes(Vec<u8>),
+    TooMuch,
+}
+
+/// Read one pipe on its own detached thread: bounded bytes, never a
+/// blocking `read_to_end` the main poll loop would have to join. A
+/// thread stuck on a descendant-held pipe dies with the process on
+/// every path that returns an error (the group reap closes the pipe
+/// first, so normally it just finishes).
+fn spawn_pipe_reader(pipe: Option<impl Read + Send + 'static>, tx: Sender<PipeRead>) {
+    let Some(mut reader) = pipe else {
+        let _ = tx.send(PipeRead::Bytes(Vec::new()));
+        return;
+    };
+    let spawn = std::thread::Builder::new()
+        .name("hearthr-env-pipe".into())
+        .spawn(move || {
+            let mut buf = [0u8; 8 * 1024];
+            let mut got: Vec<u8> = Vec::new();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if got.len() + read > MAX_PROVIDER_OUTPUT_BYTES {
+                            let _ = tx.send(PipeRead::TooMuch);
+                            return;
+                        }
+                        got.extend_from_slice(&buf[..read]);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(PipeRead::Bytes(got));
+        });
+    // If the thread itself cannot start, its sender drops with it and
+    // the channel answers disconnected: the drain reads that as empty.
+    drop(spawn);
+}
+
+fn drain_pipe(rx: &Receiver<PipeRead>, which: &str, program: &str) -> Result<Vec<u8>, String> {
+    match rx.recv_timeout(PIPE_DRAIN_GRACE) {
+        Ok(PipeRead::Bytes(bytes)) => Ok(bytes),
+        Ok(PipeRead::TooMuch) => Err(format!(
+            "env provider {program} {which} output exceeded {MAX_PROVIDER_OUTPUT_BYTES} bytes"
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "env provider {program} closed its exit but kept its {which} pipe open past the drain grace"
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+    }
+}
+
+/// Put the provider in its own process group so [`reap_group`] can take
+/// the whole tree — the provider and everything it started — down with
+/// one signal.
+#[cfg(unix)]
+fn configure_provider_group(builder: &mut ProcessCommand) {
+    use std::os::unix::process::CommandExt as _;
+    // The `setpgid` runs in the forked child before it execs; the
+    // provider leads its own group from its first instruction.
+    builder.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_provider_group(_builder: &mut ProcessCommand) {}
+
+/// Kill every process still in the provider's group. The provider ran in
+/// its own group, so the group id is its pid.
+#[cfg(unix)]
+fn reap_group(pid: u32) {
+    // SAFETY: `killpg` with a recorded provider pid; a group that is
+    // already gone answers ESRCH, which is exactly the desired state.
+    unsafe { libc::killpg(pid as libc::c_int, libc::SIGKILL) };
+}
+
+/// Without process-group semantics on this platform, the closest the
+/// standard library reaches is the scheduler's own tree kill.
+#[cfg(not(unix))]
+fn reap_group(pid: u32) {
+    let pid = pid.to_string();
+    let _ = ProcessCommand::new("taskkill")
+        .args(["/PID", &pid, "/T", "/F"])
+        .output();
+}
+
+fn reap_process(child: &mut Child, pid: u32) {
+    reap_group(pid);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Spawn `binary` directly with `base_env` merged with optional `provider` leases in memory.
@@ -251,15 +402,6 @@ pub fn spawn_with_env_provider(
         .spawn()
         .map_err(|err| format!("spawning {}: {err}", binary.display()))?;
     Ok((child, redacted))
-}
-
-fn read_pipe_bytes(pipe: Option<impl Read>) -> Vec<u8> {
-    let Some(mut reader) = pipe else {
-        return Vec::new();
-    };
-    let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf);
-    buf
 }
 
 fn parse_env_output(raw: &str) -> Result<Vec<(String, String)>, String> {
@@ -459,5 +601,64 @@ mod tests {
                 ("C".into(), "added".into()),
             ]
         );
+    }
+
+    /// Wait for `pattern` to stop matching any process (a SIGKILL that
+    /// was just delivered takes a moment to show up in the process
+    /// table).
+    #[cfg(unix)]
+    fn assert_no_process(pattern: &str) {
+        for _ in 0..100 {
+            let found = std::process::Command::new("pgrep")
+                .args(["-f", pattern])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !found {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("process matching {pattern:?} outlived the reap");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversize_provider_output_is_refused_without_echoing_bytes() {
+        let oversize = EnvProviderCmd::new("sh", ["-c", "head -c 131072 /dev/zero"]);
+        let err = fetch_env_pairs(&oversize).unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
+        assert!(err.contains(&MAX_PROVIDER_OUTPUT_BYTES.to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_providers_stderr_never_rides_the_error() {
+        let failing = EnvProviderCmd::new("sh", ["-c", "echo CANARY-STDERR-999 >&2; exit 3"]);
+        let err = fetch_env_pairs(&failing).unwrap_err();
+        assert!(err.contains("exited 3"), "{err}");
+        assert!(!err.contains("CANARY-STDERR-999"), "raw diagnostics echoed: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_providers_whole_group_is_reaped() {
+        let stalling = EnvProviderCmd::new("sh", ["-c", "sleep 313131 & exec sleep 313131"])
+            .timeout_secs(1);
+        let err = fetch_env_pairs(&stalling).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert_no_process("sleep 313131");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_held_open_by_a_descendant_is_reaped_not_waited_on() {
+        // The provider exits 0, but its backgrounded child inherited the
+        // stdout pipe and never closes it: the launcher must reap the
+        // group, not hang on the read.
+        let held = EnvProviderCmd::new("sh", ["-c", "sleep 314141 & echo LEASE=ok; exit 0"]);
+        let err = fetch_env_pairs(&held).unwrap_err();
+        assert!(err.contains("pipe"), "{err}");
+        assert_no_process("sleep 314141");
     }
 }

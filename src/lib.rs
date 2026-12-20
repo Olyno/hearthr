@@ -27,6 +27,14 @@
 //!   spec names it for the Windows filter ([`ServiceSpec::windows_env_drop`]).
 //!   Deciding *which* secret and *where* it lives (OS keyring, vault,
 //!   nothing) is the caller's law.
+//! - Where the launch environment is re-fetched instead of handed over,
+//!   it is fetched **on every start, in memory only**: set
+//!   [`ServiceSpec::env_provider_cmd`] and the installed artifacts name
+//!   the launcher (`hearthr run --data-dir <dir>`, [`launch_service`] for
+//!   a library's own launcher binary) instead of the app; the launcher
+//!   runs the provider, caps its output and runtime, reaps its process
+//!   group on any failure, execs the app with the fresh values in its
+//!   environment, and never writes one to a file, argv, or a log.
 //! - It picks the adapter for the machine it runs on via [`detect`], and
 //!   answers `None` when no runner exists — the caller keeps supervising
 //!   its child process, which is every machine's default posture.
@@ -52,6 +60,7 @@
 //!     healthcheck: None,
 //!     log_rotation: None,
 //!     env_provider_cmd: None,
+//!     launcher: None,
 //! };
 //! // The pairs are the service's launch environment, from wherever the
 //! // caller keeps secrets.
@@ -94,7 +103,7 @@ pub mod windows;
 
 pub use env_provider::{
     fetch_env_pairs, merge_env_pairs, redact_pairs, spawn_with_env_provider, EnvProviderCmd,
-    RedactedEnvPair, ResolvedEnv, REDACTED_VALUE,
+    RedactedEnvPair, ResolvedEnv, MAX_PROVIDER_OUTPUT_BYTES, REDACTED_VALUE,
 };
 pub use healthcheck::{
     check_health, check_health_once, wait_for_healthy, HealthProbe, HealthStatus, Healthcheck,
@@ -104,9 +113,9 @@ pub use log_rotation::{
     list_log_files, read_log_tail, rotate_log, rotated_log_path, LogRotation, RotatingWriter,
 };
 pub use orchestration::{
-    install, installed, load_spec, probe, read_logs, read_spec, redacted_provider_env,
-    resolve_provider_env, rotate_logs, set_running, spawn_with_provider, sync_launch_env,
-    uninstall,
+    install, installed, launch_service, load_spec, probe, read_logs, read_spec,
+    redacted_provider_env, resolve_launcher, resolve_provider_env, rotate_logs, set_running,
+    spawn_with_provider, sync_launch_env, uninstall, LAUNCHER_ENV_VAR,
 };
 pub use runner::{detect, detect_os, OsServiceRunner};
 pub use service::{IntoEnvPairs, Service, ServiceBuilder};

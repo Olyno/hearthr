@@ -17,6 +17,7 @@ enum CommandAction {
     Uninstall(TargetArgs),
     Start(TargetArgs),
     Stop(TargetArgs),
+    Run(TargetArgs),
     Status(StatusArgs),
     Logs(LogsArgs),
 }
@@ -70,6 +71,7 @@ struct InstallArgs {
     env_provider_program: Option<String>,
     env_provider_args: Vec<String>,
     env_provider_timeout: Option<u64>,
+    launcher: Option<PathBuf>,
     json: bool,
 }
 
@@ -107,6 +109,7 @@ fn run_action(action: CommandAction) -> Result<(), String> {
         CommandAction::Uninstall(target) => execute_lifecycle(target, |svc| svc.uninstall()),
         CommandAction::Start(target) => execute_lifecycle(target, |svc| svc.start()),
         CommandAction::Stop(target) => execute_lifecycle(target, |svc| svc.stop()),
+        CommandAction::Run(target) => execute_run(target),
         CommandAction::Status(args) => execute_status(args),
         CommandAction::Logs(args) => execute_logs(args),
     }
@@ -185,6 +188,9 @@ fn execute_install(args: InstallArgs) -> Result<(), String> {
         }
         builder = builder.env_provider_cmd(provider);
     }
+    if let Some(launcher) = args.launcher {
+        builder = builder.launcher(launcher);
+    }
 
     let (_, state) = builder.install(args.env_pairs)?;
     print_state(&state, args.json)
@@ -238,6 +244,20 @@ fn execute_lifecycle(
     let service = Service::load(data_dir)?;
     let state = op(&service)?;
     print_state(&state, target.json)
+}
+
+/// The launcher verb the installed artifacts name: fetch the provider's
+/// fresh lease (when configured) and hand this process over to the app.
+/// On unix the exec replaces the process, so the OS manager tracks the
+/// app itself; the values never touch argv, a file, or this output.
+fn execute_run(target: TargetArgs) -> Result<(), String> {
+    let data_dir = resolve_target_dir(target.name.as_deref(), target.data_dir)?;
+    let service = Service::load(data_dir)?;
+    let code = hearthr::launch_service(service.spec())?;
+    if code != 0 {
+        return Err(format!("the service process exited with code {code}"));
+    }
+    Ok(())
 }
 
 fn execute_status(args: StatusArgs) -> Result<(), String> {
@@ -314,6 +334,7 @@ fn parse_cli(args: &[String]) -> Result<CommandAction, String> {
         "uninstall" => parse_target(&args[1..]).map(CommandAction::Uninstall),
         "start" => parse_target(&args[1..]).map(CommandAction::Start),
         "stop" => parse_target(&args[1..]).map(CommandAction::Stop),
+        "run" => parse_target(&args[1..]).map(CommandAction::Run),
         "status" => {
             parse_target(&args[1..]).map(|target| CommandAction::Status(StatusArgs { target }))
         }
@@ -437,6 +458,9 @@ fn parse_install(args: &[String]) -> Result<InstallArgs, String> {
                     "--env-provider-timeout",
                 )?)
             }
+            "--launcher" => {
+                parsed.launcher = Some(PathBuf::from(take_value(args, &mut idx, "--launcher")?))
+            }
             "--json" => parsed.json = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag {flag:?} for install"))
@@ -555,10 +579,12 @@ fn print_usage() {
          \tuninstall   Stop, unregister, and remove artifacts\n\
          \tstart       Start an installed service\n\
          \tstop        Stop a running service\n\
+         \trun         Launcher verb for installed artifacts: fetch the env\n\
+         \t            provider's fresh values and exec the service app\n\
          \tstatus      Show service registration, running, and health status\n\
          \tlogs        Tail or rotate service log files\n\
          \n\
-         TARGETING (for uninstall/start/stop/status/logs):\n\
+         \tTARGETING (for uninstall/start/stop/run/status/logs):\n\
          \t--name <NAME>        Resolve default platform data directory for service\n\
          \t--data-dir <PATH>    Explicit service data directory\n\
          \t--json               Emit JSON output (status/lifecycle commands)\n\
@@ -575,7 +601,9 @@ fn print_usage() {
          \t--log-dir <PATH>     Custom log directory\n\
          \t--log-max-bytes <N>  Log rotation byte threshold\n\
          \t--log-max-files <N>  Maximum rotated archives to keep\n\
-         \t--env-provider <CMD> Runtime env provider command\n"
+         \t--env-provider <CMD> Runtime env provider command\n\
+        \t--launcher <PATH>    Stable per-user launcher the service starts on\n\
+        \t                     every run when an env provider is configured\n"
     );
 }
 

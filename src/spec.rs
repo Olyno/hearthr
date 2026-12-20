@@ -78,6 +78,17 @@ pub struct ServiceSpec {
     /// environment pairs without embedding secrets into unit/plist/XML files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_provider_cmd: Option<EnvProviderCmd>,
+    /// The executable the OS starts on every service launch while an
+    /// [`EnvProviderCmd`] is configured: it runs the provider afresh at
+    /// each start and hands the app the values in memory, so the native
+    /// artifact never carries one. For a CLI install this is the CLI
+    /// itself (`hearthr run --data-dir <dir>`); a library install names
+    /// a stable per-user binary that embeds this crate's launcher
+    /// ([`crate::launch_service`]). Unused when no provider is
+    /// configured — that service launches the app directly, as it always
+    /// has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<PathBuf>,
 }
 
 impl ServiceSpec {
@@ -96,6 +107,44 @@ impl ServiceSpec {
         words.extend(self.args.iter().cloned());
         words.extend(self.windows_args.iter().cloned());
         words
+    }
+
+    /// The argv the unix artifacts (`ExecStart=`, launchd
+    /// `ProgramArguments`) name. With a provider configured the unit
+    /// names the launcher instead of the app: the provider runs on every
+    /// start and the credential is injected in memory, never rendered
+    /// into the artifact. Without one the app itself is the target,
+    /// exactly as before. (A provider without a launcher is refused by
+    /// the install preflight; a hand-written artifact in that state
+    /// falls back to the direct launch rather than inventing a path.)
+    pub(crate) fn unix_launch(&self) -> Vec<String> {
+        match self.launch_argv() {
+            Some(words) => words,
+            None => self.unix_exec(),
+        }
+    }
+
+    /// The Windows sibling of [`unix_launch`](Self::unix_launch) for the
+    /// wrapper's command line.
+    pub(crate) fn windows_launch(&self) -> Vec<String> {
+        match self.launch_argv() {
+            Some(words) => words,
+            None => self.windows_exec(),
+        }
+    }
+
+    /// The launcher verb: `run --data-dir <dir>`, so the started
+    /// launcher re-reads this very spec and takes the app's argv from
+    /// it — nothing credential-shaped is interpolated here.
+    fn launch_argv(&self) -> Option<Vec<String>> {
+        self.env_provider_cmd.as_ref()?;
+        let launcher = self.launcher.as_ref()?;
+        Some(vec![
+            launcher.to_string_lossy().into_owned(),
+            "run".into(),
+            "--data-dir".into(),
+            self.data_dir.to_string_lossy().into_owned(),
+        ])
     }
 
     /// The Windows-filtered launch environment: every pair except the
@@ -215,6 +264,7 @@ mod tests {
         assert!(parsed.healthcheck.is_none());
         assert!(parsed.log_rotation.is_none());
         assert!(parsed.env_provider_cmd.is_none());
+        assert!(parsed.launcher.is_none());
         assert_eq!(parsed.log_path(), PathBuf::from("/tmp/mydoor/mydoor.log"));
     }
 
@@ -237,6 +287,7 @@ mod tests {
             healthcheck: None,
             log_rotation: Some(LogRotation::new(1024, 3).with_log_dir("/var/log/mydoor")),
             env_provider_cmd: None,
+            launcher: None,
         };
         assert_eq!(spec.log_path(), PathBuf::from("/var/log/mydoor/mydoor.log"));
     }
