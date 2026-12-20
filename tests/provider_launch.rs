@@ -98,10 +98,7 @@ impl World {
         fs::write(&provider, PRODUCER).unwrap();
         fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.path().join("lease counter.txt"), "").unwrap();
-        World {
-            root,
-            launcher,
-        }
+        World { root, launcher }
     }
 
     fn base(&self) -> PathBuf {
@@ -420,8 +417,7 @@ fn every_generated_launch_target_fetches_a_fresh_lease_into_memory_only() {
     // Run the unit's literal target twice: two launches, two fresh values.
     let target = world.generated_unit_target();
     assert_eq!(
-        target,
-        launchd_target,
+        target, launchd_target,
         "systemd and launchd generate the same launch verb"
     );
 
@@ -454,7 +450,12 @@ fn every_generated_launch_target_fetches_a_fresh_lease_into_memory_only() {
     let swept = collect_bytes(world.root.path());
     let swept_text = String::from_utf8_lossy(&swept).into_owned();
     for (value, which) in [(&first_value, "first"), (&second_value, "second")] {
-        assert_absent(&swept, &swept_text, value, &format!("{which} launch's files"));
+        assert_absent(
+            &swept,
+            &swept_text,
+            value,
+            &format!("{which} launch's files"),
+        );
     }
     let joined_target = target.join(" ");
     assert!(!joined_target.contains(&first_value));
@@ -473,19 +474,21 @@ fn every_generated_launch_target_fetches_a_fresh_lease_into_memory_only() {
     let status_text = world.status_json();
     assert!(status_text.contains("\"installed\": true"), "{status_text}");
     for (value, which) in [(&first_value, "first"), (&second_value, "second")] {
-        assert!(!status_text.contains(value), "status leaked the {which} value");
+        assert!(
+            !status_text.contains(value),
+            "status leaked the {which} value"
+        );
     }
 
     // Debug of a freshly resolved lease redacts, never reveals.
-    let provider = service.spec().env_provider_cmd.as_ref().expect("provider set");
+    let provider = service
+        .spec()
+        .env_provider_cmd
+        .as_ref()
+        .expect("provider set");
     let resolved = hearthr::fetch_env_pairs(provider).expect("the producer answers");
     let debug_text = format!("{resolved:?}");
-    let fresh_value = resolved
-        .pairs()
-        .first()
-        .expect("one pair")
-        .1
-        .clone();
+    let fresh_value = resolved.pairs().first().expect("one pair").1.clone();
     assert!(debug_text.contains("LEASE"));
     assert!(
         !debug_text.contains(&fresh_value),
@@ -503,7 +506,10 @@ fn a_broken_producer_refuses_the_launch_starts_no_app_and_leaves_no_helper() {
     // the launcher must time out, exec nothing, and reap the whole group.
     world.replace_producer("#!/bin/sh\nsleep 413131 & exec sleep 413131\n");
     let stalled = world.run_target(&target);
-    assert!(!stalled.status.success(), "a stalled producer must refuse the launch");
+    assert!(
+        !stalled.status.success(),
+        "a stalled producer must refuse the launch"
+    );
     let stalled_err = String::from_utf8_lossy(&stalled.stderr).into_owned();
     assert!(stalled_err.contains("timed out"), "{stalled_err}");
     assert!(
@@ -515,7 +521,10 @@ fn a_broken_producer_refuses_the_launch_starts_no_app_and_leaves_no_helper() {
     // Malformed output: refused without echoing the offending line.
     world.replace_producer("#!/bin/sh\nprintf 'CANARY-MALFORMED-LINE\\n'\n");
     let malformed = world.run_target(&target);
-    assert!(!malformed.status.success(), "malformed output must refuse the launch");
+    assert!(
+        !malformed.status.success(),
+        "malformed output must refuse the launch"
+    );
     let malformed_err = String::from_utf8_lossy(&malformed.stderr).into_owned();
     assert!(malformed_err.contains("malformed"), "{malformed_err}");
     assert!(
@@ -527,7 +536,10 @@ fn a_broken_producer_refuses_the_launch_starts_no_app_and_leaves_no_helper() {
     // Oversize output: bounded, refused, echoed not.
     world.replace_producer("#!/bin/sh\nhead -c 5000000 /dev/zero\n");
     let oversized = world.run_target(&target);
-    assert!(!oversized.status.success(), "oversize output must refuse the launch");
+    assert!(
+        !oversized.status.success(),
+        "oversize output must refuse the launch"
+    );
     let oversized_err = String::from_utf8_lossy(&oversized.stderr).into_owned();
     assert!(oversized_err.contains("exceeded"), "{oversized_err}");
     assert!(!world.app_marker().exists());
@@ -535,7 +547,10 @@ fn a_broken_producer_refuses_the_launch_starts_no_app_and_leaves_no_helper() {
     // Nonzero exit: its own stderr canary never rides the error.
     world.replace_producer("#!/bin/sh\necho STDERR-CANARY-VALUE >&2\nexit 3\n");
     let failed = world.run_target(&target);
-    assert!(!failed.status.success(), "a failing provider must refuse the launch");
+    assert!(
+        !failed.status.success(),
+        "a failing provider must refuse the launch"
+    );
     let failed_err = String::from_utf8_lossy(&failed.stderr).into_owned();
     assert!(failed_err.contains("exited 3"), "{failed_err}");
     assert!(
@@ -555,7 +570,10 @@ fn a_broken_producer_refuses_the_launch_starts_no_app_and_leaves_no_helper() {
     );
     let healed_value = observed_value(&healed, "OBSERVED=");
     assert!(healed_value.starts_with("lease-"), "{healed_value}");
-    assert!(world.app_marker().exists(), "the corrected launch ran the app");
+    assert!(
+        world.app_marker().exists(),
+        "the corrected launch ran the app"
+    );
 }
 
 #[test]
@@ -599,7 +617,10 @@ fn the_provider_and_launcher_never_reach_the_artifacts_themselves() {
     let spec = ServiceSpecFixture::build(&data);
     let unit_files = SystemdUserRunner::at("/fake-home").install_files(&spec.spec, &[]);
     let unit = &unit_files[0].contents;
-    assert!(unit.contains("EnvironmentFile="), "the static file is the unit's");
+    assert!(
+        unit.contains("EnvironmentFile="),
+        "the static file is the unit's"
+    );
     assert!(
         !unit.contains("lease producer") && !unit.contains("super-lease"),
         "the provider and its demo value never enter the unit: {unit}"

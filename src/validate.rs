@@ -102,11 +102,11 @@ pub(crate) fn validate_env(env: &[(String, String)]) -> Result<(), String> {
     for (key, value) in env {
         if key.is_empty()
             || !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            return Err(format!("env key is not a valid name for every backend: {key:?}"));
+            return Err(format!(
+                "env key is not a valid name for every backend: {key:?}"
+            ));
         }
         if has_control_chars(value) {
             return Err(format!(
@@ -172,7 +172,12 @@ fn validate_exec_words(spec: &ServiceSpec) -> Result<(), String> {
     if let Some(launcher) = &spec.launcher {
         reject_control_path("launcher path", launcher)?;
     }
-    for word in spec.args.iter().chain(&spec.unix_args).chain(&spec.windows_args) {
+    for word in spec
+        .args
+        .iter()
+        .chain(&spec.unix_args)
+        .chain(&spec.windows_args)
+    {
         reject_control("exec word", word)?;
     }
     for key in &spec.windows_env_drop {
@@ -223,9 +228,7 @@ fn validate_paths(spec: &ServiceSpec) -> Result<(), String> {
     }
     // The file itself must not be a symlink either: writing through it
     // would plant the launch environment wherever the link points.
-    if std::fs::symlink_metadata(&spec.env_file)
-        .is_ok_and(|meta| meta.file_type().is_symlink())
-    {
+    if std::fs::symlink_metadata(&spec.env_file).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(format!(
             "env file is a symlink, refusing to write through it: {}",
             spec.env_file.display()
@@ -254,7 +257,9 @@ fn has_control_chars(value: &str) -> bool {
 
 fn reject_control(label: &str, value: &str) -> Result<(), String> {
     if has_control_chars(value) {
-        return Err(format!("{label} carries a CR/LF or control character: {value:?}"));
+        return Err(format!(
+            "{label} carries a CR/LF or control character: {value:?}"
+        ));
     }
     Ok(())
 }
@@ -335,9 +340,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut spec = base_spec(dir.path());
         spec.id.systemd = "../../escape.service".into();
-        assert!(validate_spec(&spec).unwrap_err().contains("plain file name"));
+        assert!(validate_spec(&spec)
+            .unwrap_err()
+            .contains("plain file name"));
         spec.id.systemd = "/tmp/evil.service".into();
-        assert!(validate_spec(&spec).unwrap_err().contains("plain file name"));
+        assert!(validate_spec(&spec)
+            .unwrap_err()
+            .contains("plain file name"));
         spec.id.systemd = "no-extension".into();
         assert!(validate_spec(&spec).unwrap_err().contains(".service"));
         spec.id.systemd = "mydoor.service".into();
@@ -359,7 +368,9 @@ mod tests {
         assert!(validate_spec(&spec).unwrap_err().contains("exec word"));
         spec.args = vec![];
         spec.id.systemd = "a\nb.service".into();
-        assert!(validate_spec(&spec).unwrap_err().contains("control character"));
+        assert!(validate_spec(&spec)
+            .unwrap_err()
+            .contains("control character"));
 
         validate_env(&[("K".into(), "line1\nFORGED=1".into())])
             .expect_err("an env value cannot forge a line");
@@ -373,7 +384,9 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let mut spec = base_spec(&data);
         spec.env_file = dir.path().join("outside.env");
-        assert!(validate_spec(&spec).unwrap_err().contains("inside the service data dir"));
+        assert!(validate_spec(&spec)
+            .unwrap_err()
+            .contains("inside the service data dir"));
     }
 
     #[cfg(unix)]

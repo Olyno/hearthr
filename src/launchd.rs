@@ -22,7 +22,7 @@
 
 use std::path::PathBuf;
 
-use crate::runner::OsServiceRunner;
+use crate::runner::{ManagerView, OsServiceRunner};
 use crate::spec::{Command, ServiceFile, ServiceSpec};
 
 pub struct LaunchAgentRunner {
@@ -190,6 +190,41 @@ impl OsServiceRunner for LaunchAgentRunner {
         )) {
             Ok(out) => out.contains("state = running"),
             Err(_) => false,
+        }
+    }
+
+    /// The same `print` probe, read at full truth: the running word is
+    /// `Up`, any other loaded state is `Down`, and a complaint that the
+    /// job cannot be found is launchd's own shape for "not in the
+    /// domain" — which after its stop verb (`bootout`) is simply the
+    /// stopped posture while the plist stands as the next login's
+    /// registration. With the plist gone too, the answer is `Unknown`;
+    /// any other complaint is the domain not answering — `Unreachable`,
+    /// never filed as a stop that happened.
+    fn view(&self, spec: &ServiceSpec) -> ManagerView {
+        match crate::io::exec_probe(&Command::new(
+            "launchctl",
+            vec!["print".into(), self.job(spec)],
+        )) {
+            None => ManagerView::Unreachable,
+            Some(probe) if probe.ok => {
+                if probe.stdout.contains("state = running") {
+                    ManagerView::Up
+                } else {
+                    ManagerView::Down
+                }
+            }
+            Some(probe) => {
+                if probe.out().to_lowercase().contains("could not find") {
+                    if self.plist_path(spec).is_file() {
+                        ManagerView::Down
+                    } else {
+                        ManagerView::Unknown
+                    }
+                } else {
+                    ManagerView::Unreachable
+                }
+            }
         }
     }
 }

@@ -24,7 +24,7 @@
 
 use std::path::PathBuf;
 
-use crate::runner::OsServiceRunner;
+use crate::runner::{ManagerView, OsServiceRunner};
 use crate::spec::{Command, ServiceFile, ServiceSpec};
 
 pub struct SystemdUserRunner {
@@ -203,6 +203,60 @@ impl OsServiceRunner for SystemdUserRunner {
             ],
         ))
         .is_ok()
+    }
+
+    /// One `show` asks systemd both questions: does it **know** the unit
+    /// (`LoadState=`) and does it say it is **up** (`ActiveState=`) —
+    /// and systemd answers unit questions with exit 0 even for
+    /// `not-found`, so a non-zero exit or an answer that names no
+    /// `LoadState` is the manager not answering (bus down, user session
+    /// gone). That answer is `Unreachable`, never a `Down`: a service
+    /// systemd could not speak about is not a stopped service.
+    fn view(&self, spec: &ServiceSpec) -> ManagerView {
+        match crate::io::exec_probe(&Command::new(
+            "systemctl",
+            vec![
+                "--user".into(),
+                "show".into(),
+                spec.id.systemd.clone(),
+                "--property=LoadState,ActiveState".into(),
+            ],
+        )) {
+            None => ManagerView::Unreachable,
+            Some(probe) if probe.ok => classify_show(&probe.stdout),
+            Some(_) => ManagerView::Unreachable,
+        }
+    }
+}
+
+/// Read systemd's `show --property=LoadState,ActiveState` answer. An
+/// output that names no `LoadState` is not an answer about the unit;
+/// `not-found` is the manager's own "never heard of it"; `activating`
+/// and `reloading` count as up — a unit coming up must not be started
+/// beside itself. A successful call that printed nothing at all keeps
+/// the exit-code trust `running()` always placed in it (systemd always
+/// prints a `LoadState=` line, so this shape only comes from a
+/// manager-shaped stand-in that answers through exit codes alone).
+pub(crate) fn classify_show(stdout: &str) -> ManagerView {
+    if stdout.trim().is_empty() {
+        return ManagerView::Up;
+    }
+    let mut load = None;
+    let mut active = None;
+    for line in stdout.lines() {
+        if let Some(value) = line.strip_prefix("LoadState=") {
+            load = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("ActiveState=") {
+            active = Some(value.trim());
+        }
+    }
+    match load {
+        None => ManagerView::Unreachable,
+        Some("not-found") => ManagerView::Unknown,
+        Some(_) => match active {
+            Some("active" | "activating" | "reloading") => ManagerView::Up,
+            _ => ManagerView::Down,
+        },
     }
 }
 
@@ -548,8 +602,10 @@ mod tests {
         let home = Path::new("/fake-home");
         let runner = SystemdUserRunner::at(home);
         let mut svc_spec = spec(home);
-        svc_spec.env_provider_cmd =
-            Some(crate::env_provider::EnvProviderCmd::new("/bin/lease-tool", Vec::<String>::new()));
+        svc_spec.env_provider_cmd = Some(crate::env_provider::EnvProviderCmd::new(
+            "/bin/lease-tool",
+            Vec::<String>::new(),
+        ));
         svc_spec.launcher = Some(home.join(".local/bin/hearthr"));
 
         let unit = &runner.install_files(&svc_spec, &[])[0].contents;
@@ -605,5 +661,38 @@ mod tests {
                 && exec.contains("\"/fake-home/my service data\""),
             "every space-bearing launcher word is one quoted token: {exec}"
         );
+    }
+
+    #[test]
+    fn the_show_answer_is_read_as_up_down_or_never_heard() {
+        // A loaded unit that answers is up or down; activating counts up
+        // (a unit coming up must not be started beside itself).
+        assert_eq!(
+            classify_show("LoadState=loaded\nActiveState=active\n"),
+            ManagerView::Up
+        );
+        assert_eq!(
+            classify_show("LoadState=loaded\nActiveState=activating\n"),
+            ManagerView::Up
+        );
+        assert_eq!(
+            classify_show("LoadState=loaded\nActiveState=inactive\n"),
+            ManagerView::Down
+        );
+        assert_eq!(
+            classify_show("LoadState=masked\nActiveState=failed\n"),
+            ManagerView::Down
+        );
+        // The manager's own words for "never heard of it".
+        assert_eq!(
+            classify_show("LoadState=not-found\nActiveState=inactive\n"),
+            ManagerView::Unknown
+        );
+        // An answer about nothing (not even a property line) is no answer.
+        assert_eq!(classify_show("garbage\n"), ManagerView::Unreachable);
+        // A successful call that printed nothing keeps the exit-code
+        // trust running() places in it (real systemd always prints the
+        // property lines; only an exit-code-only stand-in answers empty).
+        assert_eq!(classify_show(""), ManagerView::Up);
     }
 }

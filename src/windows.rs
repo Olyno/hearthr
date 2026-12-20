@@ -27,7 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::runner::OsServiceRunner;
+use crate::runner::{ManagerView, OsServiceRunner};
 use crate::spec::{Command, ServiceFile, ServiceSpec};
 /// The Task Scheduler adapter is stateless: every path it owns derives
 /// from the spec's data dir, so one value serves every install.
@@ -174,7 +174,14 @@ impl OsServiceRunner for WindowsTaskRunner {
 
     fn restart_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
         vec![
-            Command::lenient(
+            // Strict, not lenient: the bounce only runs while the
+            // scheduler says the task is up, so a failed `/End` here is
+            // a refusal, not the "was not running" clean slate a
+            // lenient step shrugs at. `run_all` halts the sequence at a
+            // strict failure — the `/Run` step never fires behind a
+            // refused end, which is what keeps a refused stop from
+            // being answered with a second live instance of the task.
+            Command::new(
                 "schtasks",
                 vec!["/End".into(), "/TN".into(), spec.id.windows.clone()],
             ),
@@ -199,6 +206,47 @@ impl OsServiceRunner for WindowsTaskRunner {
         }
         crate::io::exec(&self.schtasks(spec, "/Query", &["/XML"]))
             .is_ok_and(|text| text.contains("<Status>Running</Status>"))
+    }
+
+    /// The scheduler's own two answers: does it **know** the task at all
+    /// (`/Query` — a task deleted behind the XML files' back answers
+    /// "cannot find"), and is the task **up** (the PowerShell state
+    /// probe, or the legacy XML heuristic where PowerShell is absent).
+    /// A scheduler that will not answer is `Unreachable` — never a task
+    /// read as "stopped"; a task the scheduler forgot while its
+    /// artifacts stand is `Unknown`, and reconciliation reads it as the
+    /// stale registration that `register` repairs.
+    fn view(&self, spec: &ServiceSpec) -> ManagerView {
+        match crate::io::exec_probe(&self.schtasks(spec, "/Query", &[])) {
+            None => ManagerView::Unreachable,
+            Some(probe) if !probe.ok => {
+                if probe.out().to_lowercase().contains("cannot find") {
+                    ManagerView::Unknown
+                } else {
+                    ManagerView::Unreachable
+                }
+            }
+            Some(_answered) => {
+                if !crate::runner::tool_on_path("powershell") {
+                    return match crate::io::exec_probe(&self.schtasks(spec, "/Query", &["/XML"])) {
+                        Some(xml) if xml.ok && xml.stdout.contains("<Status>Running</Status>") => {
+                            ManagerView::Up
+                        }
+                        Some(xml) if xml.ok => ManagerView::Down,
+                        Some(_) | None => ManagerView::Unreachable,
+                    };
+                }
+                match crate::io::exec_probe(&self.running_cmd(spec)) {
+                    Some(state) if state.ok => ManagerView::Up,
+                    Some(state) if state.stdout.trim().is_empty() && !state.ok => {
+                        // PowerShell complained instead of answering.
+                        ManagerView::Unreachable
+                    }
+                    Some(_) => ManagerView::Down,
+                    None => ManagerView::Unreachable,
+                }
+            }
+        }
     }
 }
 
@@ -408,9 +456,15 @@ mod tests {
         );
         assert_eq!(install[1].args[0], "/Create");
         assert_eq!(install[2].args, vec!["/Run", "/TN", "My Door"]);
-        // Restart is end+run: the wrapper IS the environment.
+        // Restart is end+run: the wrapper IS the environment. The end
+        // is strict — a refused end must halt the sequence before the
+        // run step, so a refused stop can never stack a second instance.
         let restart = runner.restart_cmds(&s);
         assert_eq!(restart.len(), 2);
+        assert!(
+            !restart[0].lenient,
+            "a refused /End is a refusal, not a clean slate"
+        );
         assert_eq!(restart[1].args[0], "/Run");
     }
 

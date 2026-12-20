@@ -115,11 +115,12 @@ pub use log_rotation::{
     RotatingWriter, MAX_LINE_BYTES, TRUNCATION_MARKER,
 };
 pub use orchestration::{
-    install, installed, launch_service, load_spec, probe, read_logs, read_spec,
-    redacted_provider_env, resolve_launcher, resolve_provider_env, rotate_logs, rotate_logs_now,
-    set_running, spawn_with_provider, sync_launch_env, uninstall, LAUNCHER_ENV_VAR,
+    install, installed, launch_service, load_spec, probe, read_logs, read_spec, reconcile_status,
+    redacted_provider_env, register, resolve_launcher, resolve_provider_env, restart, rotate_logs,
+    rotate_logs_now, set_running, spawn_with_provider, sync_launch_env, uninstall, LifecycleError,
+    ServiceStatus, StatusReport, LAUNCHER_ENV_VAR,
 };
-pub use runner::{detect, detect_os, OsServiceRunner};
+pub use runner::{detect, detect_os, runner_available, ManagerView, OsServiceRunner};
 pub use service::{IntoEnvPairs, Service, ServiceBuilder};
 pub use spec::{Command, ServiceFile, ServiceSpec, ServiceState, UnitId};
 pub use validate::SpecFileError;

@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use crate::env_provider::{EnvProviderCmd, RedactedEnvPair, ResolvedEnv};
 use crate::healthcheck::{self, HealthStatus, Healthcheck};
 use crate::log_rotation::LogRotation;
-use crate::orchestration;
+use crate::orchestration::{self, LifecycleError};
 use crate::spec::{ServiceSpec, ServiceState, UnitId};
 use crate::validate::SpecFileError;
 
@@ -393,11 +393,33 @@ impl Service {
         orchestration::set_running(&self.spec, false)
     }
 
-    /// Stop then start. A stop of a unit the OS believes is not running
-    /// is tolerated; the start result is what the caller hears.
+    /// Restart without ever doubling the process: the manager is first
+    /// asked to stop the unit, and **nothing starts unless the manager
+    /// then attests the unit is down** — a refused or ineffective stop
+    /// ends the verb with the error, never with a start stacked on top
+    /// of the live unit (the stop-`ok()`-then-start shape this replaced
+    /// answered a refusal with a duplicate). A unit already down is
+    /// simply started.
     pub fn restart(&self) -> Result<ServiceState, String> {
-        self.stop().ok();
-        self.start()
+        orchestration::restart(&self.spec).map_err(|err| err.to_string())
+    }
+
+    /// Re-register the persisted service with the manager from the
+    /// record and artifacts already on disk — the repair for a drift
+    /// [`status`](Self::status) reports as `stale_registration` that
+    /// the manager side alone explains. It cannot re-render artifacts
+    /// whose launch environment is gone (secrets are never stored);
+    /// that refusal points at [`install`](Self::install).
+    pub fn register(&self) -> Result<ServiceState, String> {
+        orchestration::register(&self.spec).map_err(|err| err.to_string())
+    }
+
+    /// The reconciled [`ServiceStatus`] verdict over this service:
+    /// the manager's live answer checked against the artifacts and the
+    /// persisted record, in the closed vocabulary of
+    /// [`ServiceStatus`](orchestration::ServiceStatus).
+    pub fn reconciled_status(&self) -> Result<orchestration::StatusReport, LifecycleError> {
+        orchestration::reconcile_status(&self.spec)
     }
 
     /// Re-render the launch-environment files with a fresh pair list

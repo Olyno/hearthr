@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use hearthr::log_rotation::{DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES};
-use hearthr::{EnvProviderCmd, Healthcheck, LogRotation, Service, ServiceState};
+use hearthr::{
+    load_spec, runner_available, EnvProviderCmd, Healthcheck, LogRotation, Service, ServiceState,
+    ServiceStatus, SpecFileError,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_LOG_LINES: usize = 50;
@@ -17,6 +20,8 @@ enum CommandAction {
     Uninstall(TargetArgs),
     Start(TargetArgs),
     Stop(TargetArgs),
+    Restart(TargetArgs),
+    Register(TargetArgs),
     Run(TargetArgs),
     Status(StatusArgs),
     Logs(LogsArgs),
@@ -40,6 +45,7 @@ struct LogsArgs {
     data_dir: Option<PathBuf>,
     lines: usize,
     rotate: bool,
+    json: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -75,53 +81,160 @@ struct InstallArgs {
     json: bool,
 }
 
-fn main() -> ExitCode {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let action = match parse_cli(&raw_args) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            eprintln!("error: {err}");
-            eprintln!("run `hearthr --help` for usage");
-            return ExitCode::from(2);
-        }
-    };
+/// The failure classes of the exit-code contract: every refusal names
+/// one, so automation branches on the exit code and the `--json` status
+/// word without parsing a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    /// The OS manager refused a start/stop/uninstall step (code 1).
+    Operation,
+    /// Invalid arguments; nothing ran (code 2).
+    InvalidArgs,
+    /// The persisted record is unreadable (code 3).
+    CorruptState,
+    /// No OS service manager on this machine — no state is ever
+    /// assumed from this, least of all `stopped` (code 4).
+    NoManager,
+    /// Nothing is registered at the target (code 5).
+    NotInstalled,
+    /// The record and the machine disagree; the message names the
+    /// repair (code 8).
+    StaleRegistration,
+    /// `register` ran and the manager refused the repair (code 9).
+    RepairFailed,
+    /// The restart's stop was refused — no second instance was
+    /// launched (code 10).
+    RestartFailed,
+}
 
-    match run_action(action) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
+impl FailureClass {
+    fn code(self) -> u8 {
+        match self {
+            FailureClass::Operation => 1,
+            FailureClass::InvalidArgs => 2,
+            FailureClass::CorruptState => 3,
+            FailureClass::NoManager => 4,
+            FailureClass::NotInstalled => 5,
+            FailureClass::StaleRegistration => 8,
+            FailureClass::RepairFailed => 9,
+            FailureClass::RestartFailed => 10,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            FailureClass::Operation => "failed",
+            FailureClass::InvalidArgs => "invalid_arguments",
+            FailureClass::CorruptState => "corrupt_state",
+            FailureClass::NoManager => "manager_unavailable",
+            FailureClass::NotInstalled => "not_installed",
+            FailureClass::StaleRegistration => "stale_registration",
+            FailureClass::RepairFailed => "repair_failed",
+            FailureClass::RestartFailed => "restart_failed",
         }
     }
 }
 
-fn run_action(action: CommandAction) -> Result<(), String> {
+/// A refusal: its class (exit code + JSON word) and the actionable
+/// message — never a secret value.
+#[derive(Debug)]
+struct Failure {
+    class: FailureClass,
+    message: String,
+}
+
+impl Failure {
+    fn new(class: FailureClass, message: impl Into<String>) -> Failure {
+        Failure {
+            class,
+            message: message.into(),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // The --json decision is made before parsing: with the flag present
+    // even a parse failure answers with one JSON object on stdout. The
+    // human-readable message still rides stderr on the failure path —
+    // scripts that read the machine answer get it too, and success
+    // stays silent on both streams.
+    let json_mode = raw_args.iter().any(|arg| arg == "--json");
+    let action = match parse_cli(&raw_args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if json_mode {
+                emit_json(
+                    false,
+                    FailureClass::InvalidArgs.name(),
+                    Some(&err),
+                    None,
+                    None,
+                );
+            }
+            eprintln!("error: {err}");
+            eprintln!("run `hearthr --help` for usage");
+            return ExitCode::from(FailureClass::InvalidArgs.code());
+        }
+    };
+
+    match run_action(action) {
+        Ok(code) => ExitCode::from(code),
+        Err(failure) => {
+            if json_mode {
+                emit_json(
+                    false,
+                    failure.class.name(),
+                    Some(&failure.message),
+                    None,
+                    None,
+                );
+            }
+            eprintln!("error: {}", failure.message);
+            ExitCode::from(failure.class.code())
+        }
+    }
+}
+
+/// Every verb answers with its exit code on success (0 unless the verb
+/// reports a state class — only `status` returns a nonzero success code,
+/// the state's own class code).
+fn run_action(action: CommandAction) -> Result<u8, Failure> {
     match action {
         CommandAction::Help => {
             print_usage();
-            Ok(())
+            Ok(0)
         }
         CommandAction::Version => {
             println!("hearthr {VERSION}");
-            Ok(())
+            Ok(0)
         }
         CommandAction::Install(args) => execute_install(*args),
-        CommandAction::Uninstall(target) => execute_lifecycle(target, |svc| svc.uninstall()),
+        CommandAction::Uninstall(target) => execute_uninstall(target),
         CommandAction::Start(target) => execute_lifecycle(target, |svc| svc.start()),
         CommandAction::Stop(target) => execute_lifecycle(target, |svc| svc.stop()),
+        CommandAction::Restart(target) => execute_restart(target),
+        CommandAction::Register(target) => execute_register(target),
         CommandAction::Run(target) => execute_run(target),
         CommandAction::Status(args) => execute_status(args),
         CommandAction::Logs(args) => execute_logs(args),
     }
 }
 
-fn execute_install(args: InstallArgs) -> Result<(), String> {
-    let name = args
-        .name
-        .ok_or_else(|| "service name is required (--name or positional)".to_string())?;
-    let program = args
-        .program
-        .ok_or_else(|| "--program <path> is required for install".to_string())?;
+fn execute_install(args: InstallArgs) -> Result<u8, Failure> {
+    require_manager()?;
+    let name = args.name.ok_or_else(|| {
+        Failure::new(
+            FailureClass::InvalidArgs,
+            "service name is required (--name or positional)",
+        )
+    })?;
+    let program = args.program.ok_or_else(|| {
+        Failure::new(
+            FailureClass::InvalidArgs,
+            "--program <path> is required for install",
+        )
+    })?;
 
     let mut builder = Service::define(name).program(program);
     if !args.args.is_empty() {
@@ -192,8 +305,10 @@ fn execute_install(args: InstallArgs) -> Result<(), String> {
         builder = builder.launcher(launcher);
     }
 
-    let (_, state) = builder.install(args.env_pairs)?;
-    print_state(&state, args.json)
+    let (_, state) = builder
+        .install(args.env_pairs)
+        .map_err(|err| Failure::new(FailureClass::Operation, err))?;
+    print_success(&state, args.json)
 }
 
 fn build_healthcheck(
@@ -204,14 +319,14 @@ fn build_healthcheck(
     interval: Option<u64>,
     timeout: Option<u64>,
     retries: Option<u32>,
-) -> Result<Option<Healthcheck>, String> {
+) -> Result<Option<Healthcheck>, Failure> {
     let kind_count =
         usize::from(http.is_some()) + usize::from(tcp.is_some()) + usize::from(cmd.is_some());
     if kind_count > 1 {
-        return Err(
-            "specify at most one of --healthcheck-http, --healthcheck-tcp, or --healthcheck-cmd"
-                .into(),
-        );
+        return Err(Failure::new(
+            FailureClass::InvalidArgs,
+            "specify at most one of --healthcheck-http, --healthcheck-tcp, or --healthcheck-cmd",
+        ));
     }
 
     let mut healthcheck = if let Some(url) = http {
@@ -236,91 +351,352 @@ fn build_healthcheck(
     Ok(Some(healthcheck))
 }
 
+/// The lifecycle shape every target-addressed verb shares: resolve the
+/// target, confirm the machine has a manager (absence is a refusal,
+/// never a state answer), load the persisted spec (typed refusal), and
+/// only then hand the handle to the verb.
+fn load_live_service(target: &TargetArgs) -> Result<Service, Failure> {
+    require_manager()?;
+    let data_dir = resolve_target_dir(target.name.as_deref(), target.data_dir.clone())?;
+    let spec = load_target_spec(&data_dir)?;
+    if !hearthr::installed(&spec) {
+        return Err(drift_failure(&spec));
+    }
+    Service::load(data_dir).map_err(|err| Failure::new(FailureClass::Operation, err))
+}
+
+/// The refusal for a target whose persisted record stands but whose
+/// manager artifact is gone — the reconciliation drift, with its repair.
+fn drift_failure(spec: &hearthr::ServiceSpec) -> Failure {
+    Failure::new(
+        FailureClass::StaleRegistration,
+        format!(
+            "the record in {} stands but the manager's artifact files are gone: the \
+             registration is stale, not running. Re-render them with `hearthr install \
+             --data-dir {} …` (the launch environment they carry is never stored here), \
+             or erase the leftover with `hearthr uninstall --data-dir {}`.",
+            spec.data_dir.display(),
+            spec.data_dir.display(),
+            spec.data_dir.display()
+        ),
+    )
+}
+
 fn execute_lifecycle(
     target: TargetArgs,
     op: impl FnOnce(&Service) -> Result<ServiceState, String>,
-) -> Result<(), String> {
-    let data_dir = resolve_target_dir(target.name.as_deref(), target.data_dir)?;
-    let service = Service::load(data_dir)?;
-    let state = op(&service)?;
-    print_state(&state, target.json)
+) -> Result<u8, Failure> {
+    let service = load_live_service(&target)?;
+    let state = op(&service).map_err(|err| Failure::new(FailureClass::Operation, err))?;
+    print_success(&state, target.json)
+}
+
+/// Map a typed lifecycle refusal onto the exit-code contract. The
+/// refused-step class depends on the verb asking: a refused restart stop
+/// is `restart_failed` (the law it protects), a refused re-registration
+/// is `repair_failed`, and an unanswered manager is always
+/// `manager_unavailable` — never a state answer.
+fn lifecycle_failure(err: hearthr::LifecycleError, refused_as: FailureClass) -> Failure {
+    let message = err.message().to_string();
+    let class = match err {
+        hearthr::LifecycleError::NoManager | hearthr::LifecycleError::ManagerUnreachable(_) => {
+            FailureClass::NoManager
+        }
+        hearthr::LifecycleError::NotInstalled(_) => FailureClass::NotInstalled,
+        hearthr::LifecycleError::StaleRegistration(_) => FailureClass::StaleRegistration,
+        hearthr::LifecycleError::Refused(_) => refused_as,
+        hearthr::LifecycleError::Failed(_) => FailureClass::Operation,
+    };
+    Failure::new(class, message)
+}
+
+/// The safe bounce. A refused stop is the refusal to hear (exit 10): the
+/// library guarantees nothing was started behind it, so the caller never
+/// wonders whether a second instance exists.
+fn execute_restart(target: TargetArgs) -> Result<u8, Failure> {
+    let service = load_live_service(&target)?;
+    let state = hearthr::restart(service.spec())
+        .map_err(|err| lifecycle_failure(err, FailureClass::RestartFailed))?;
+    print_success(&state, target.json)
+}
+
+/// The repair verb: re-ask the manager about the artifacts and record
+/// already on disk. Missing artifacts are the drift itself (exit 8,
+/// repair is `install`); a manager that refuses the re-registration is
+/// `repair_failed` (exit 9).
+fn execute_register(target: TargetArgs) -> Result<u8, Failure> {
+    require_manager()?;
+    let data_dir = resolve_target_dir(target.name.as_deref(), target.data_dir.clone())?;
+    let spec = load_target_spec(&data_dir)?;
+    if !hearthr::installed(&spec) {
+        return Err(drift_failure(&spec));
+    }
+    let state = hearthr::register(&spec)
+        .map_err(|err| lifecycle_failure(err, FailureClass::RepairFailed))?;
+    print_success(&state, target.json)
 }
 
 /// The launcher verb the installed artifacts name: fetch the provider's
 /// fresh lease (when configured) and hand this process over to the app.
 /// On unix the exec replaces the process, so the OS manager tracks the
 /// app itself; the values never touch argv, a file, or this output.
-fn execute_run(target: TargetArgs) -> Result<(), String> {
+fn execute_run(target: TargetArgs) -> Result<u8, Failure> {
     let data_dir = resolve_target_dir(target.name.as_deref(), target.data_dir)?;
-    let service = Service::load(data_dir)?;
-    let code = hearthr::launch_service(service.spec())?;
+    let service =
+        Service::load(data_dir).map_err(|err| Failure::new(FailureClass::Operation, err))?;
+    let code = hearthr::launch_service(service.spec())
+        .map_err(|err| Failure::new(FailureClass::Operation, err))?;
     if code != 0 {
-        return Err(format!("the service process exited with code {code}"));
+        return Err(Failure::new(
+            FailureClass::Operation,
+            format!("the service process exited with code {code}"),
+        ));
     }
-    Ok(())
+    Ok(0)
 }
 
-fn execute_status(args: StatusArgs) -> Result<(), String> {
-    let data_dir = resolve_target_dir(args.target.name.as_deref(), args.target.data_dir)?;
-    let service = Service::load(data_dir)?;
+fn execute_status(args: StatusArgs) -> Result<u8, Failure> {
+    let data_dir = resolve_target_dir(args.target.name.as_deref(), args.target.data_dir.clone())?;
+    require_manager()?;
+    let service = match load_spec(&data_dir) {
+        Ok(_) => {
+            Service::load(&data_dir).map_err(|err| Failure::new(FailureClass::Operation, err))?
+        }
+        Err(SpecFileError::Missing { path }) => {
+            let detail = format!(
+                "nothing is registered at {}: run `hearthr install` to register it, or \
+                 pass the right --name/--data-dir",
+                path.display()
+            );
+            if args.target.json {
+                emit_json(
+                    true,
+                    ServiceStatus::NotInstalled.as_str(),
+                    Some(&detail),
+                    None,
+                    None,
+                );
+            } else {
+                println!("status: {}", ServiceStatus::NotInstalled);
+                println!("detail: {detail}");
+            }
+            return Ok(ServiceStatus::NotInstalled.exit_code());
+        }
+        Err(err) => return Err(corrupt_failure(err)),
+    };
+    let report = service
+        .reconciled_status()
+        .map_err(|err| lifecycle_failure(err, FailureClass::Operation))?;
+    if args.target.json {
+        emit_json(
+            true,
+            report.status.as_str(),
+            report.state.detail.as_deref(),
+            Some(&report.state),
+            None,
+        );
+    } else {
+        print_state_line(&report.state, report.status);
+    }
+    Ok(report.status.exit_code())
+}
+
+fn execute_uninstall(target: TargetArgs) -> Result<u8, Failure> {
+    require_manager()?;
+    let data_dir = resolve_target_dir(target.name.as_deref(), target.data_dir.clone())?;
+    match load_spec(&data_dir) {
+        Ok(_) => {}
+        Err(SpecFileError::Missing { path }) => {
+            // Idempotent law: an uninstall of a target that finished
+            // uninstalled is the clean slate it asked for.
+            let detail = format!("nothing is registered at {path:?}: already uninstalled");
+            if target.json {
+                emit_json(
+                    true,
+                    ServiceStatus::NotInstalled.as_str(),
+                    Some(&detail),
+                    None,
+                    None,
+                );
+            } else {
+                println!("status: {}", ServiceStatus::NotInstalled);
+                println!("detail: {detail}");
+            }
+            return Ok(0);
+        }
+        Err(err) => return Err(corrupt_failure(err)),
+    }
+    let service =
+        Service::load(&data_dir).map_err(|err| Failure::new(FailureClass::Operation, err))?;
     let state = service
-        .status()
-        .ok_or_else(|| "no OS service runner on this machine".to_string())?;
-    print_state(&state, args.target.json)
+        .uninstall()
+        .map_err(|err| Failure::new(FailureClass::Operation, err))?;
+    print_success(&state, target.json)
 }
 
-fn execute_logs(args: LogsArgs) -> Result<(), String> {
-    let data_dir = resolve_target_dir(args.name.as_deref(), args.data_dir)?;
-    let service = Service::load(data_dir)?;
+fn execute_logs(args: LogsArgs) -> Result<u8, Failure> {
+    let data_dir = resolve_target_dir(args.name.as_deref(), args.data_dir.clone())?;
+    let service = match load_spec(&data_dir) {
+        Ok(spec) => Service::load(&spec.data_dir)
+            .map_err(|err| Failure::new(FailureClass::Operation, err))?,
+        Err(SpecFileError::Missing { path }) => {
+            return Err(Failure::new(
+                FailureClass::NotInstalled,
+                format!(
+                    "no service record at {path:?}: nothing to read logs for — run \
+                     `hearthr install` first (or pass the right --name/--data-dir)"
+                ),
+            ))
+        }
+        Err(err) => return Err(corrupt_failure(err)),
+    };
+    let mut rotated = false;
     if args.rotate {
         // `--rotate` is the operator asking for rotation now, not a size
         // threshold to evaluate; a live writer re-attaches to the fresh
         // active file before its next write.
-        let rotated = service.rotate_logs_now()?;
-        if rotated {
+        rotated = service
+            .rotate_logs_now()
+            .map_err(|err| Failure::new(FailureClass::Operation, err))?;
+        if rotated && !args.json {
+            // Zero progress chatter beside a JSON object — the note
+            // rides the object's detail field instead.
             eprintln!("rotated {}", service.spec().log_path().display());
         }
     }
-    let lines = service.read_logs(args.lines)?;
-    for line in lines {
-        println!("{line}");
+    let lines = service
+        .read_logs(args.lines)
+        .map_err(|err| Failure::new(FailureClass::Operation, err))?;
+    if args.json {
+        let detail = rotated.then(|| format!("rotated {}", service.spec().log_path().display()));
+        emit_json(true, "ok", detail.as_deref(), None, Some(&lines));
+    } else {
+        for line in lines {
+            println!("{line}");
+        }
     }
-    Ok(())
+    Ok(0)
 }
 
-fn resolve_target_dir(name: Option<&str>, data_dir: Option<PathBuf>) -> Result<PathBuf, String> {
+fn resolve_target_dir(name: Option<&str>, data_dir: Option<PathBuf>) -> Result<PathBuf, Failure> {
     if let Some(dir) = data_dir {
         return Ok(dir);
     }
     if let Some(service_name) = name {
         return Ok(Service::default_data_dir(service_name));
     }
-    Err("either --data-dir <path> or --name <name> is required".into())
+    Err(Failure::new(
+        FailureClass::InvalidArgs,
+        "either --data-dir <path> or --name <name> is required",
+    ))
 }
 
-fn print_state(state: &ServiceState, as_json: bool) -> Result<(), String> {
-    if as_json {
-        let json = serde_json::to_string_pretty(state)
-            .map_err(|err| format!("serializing state: {err}"))?;
-        println!("{json}");
+/// Load the persisted spec with the exit-code classes attached: a
+/// missing record is `not_installed`, an unreadable/corrupt one is
+/// `corrupt_state` (the message names the repair; zero secret values —
+/// the record never holds any).
+fn load_target_spec(data_dir: &std::path::Path) -> Result<hearthr::ServiceSpec, Failure> {
+    load_spec(data_dir).map_err(|err| match err {
+        SpecFileError::Missing { path } => Failure::new(
+            FailureClass::NotInstalled,
+            format!(
+                "no service record at {}: nothing is registered here — run `hearthr \
+                 install` first (or pass the right --name/--data-dir)",
+                path.display()
+            ),
+        ),
+        other => corrupt_failure(other),
+    })
+}
+
+fn corrupt_failure(err: SpecFileError) -> Failure {
+    Failure::new(FailureClass::CorruptState, err.to_string())
+}
+
+fn require_manager() -> Result<(), Failure> {
+    if runner_available() {
         return Ok(());
     }
+    Err(Failure::new(
+        FailureClass::NoManager,
+        "this machine has no OS service manager hearthr can drive (no systemd user \
+         manager, launchd, or Task Scheduler): nothing about the service's state is \
+         answered from here — least of all \"stopped\" — and where no manager exists \
+         the app keeps its own child supervision",
+    ))
+}
 
+/// The human shape of one state answer: the verdict first (stable word),
+/// the facts under it.
+fn print_state_line(state: &ServiceState, status: ServiceStatus) {
+    println!("status: {status}");
     println!("kind: {}", state.kind);
     println!("unit: {}", state.unit);
     println!("installed: {}", state.installed);
     println!("running: {}", state.running);
-    if let Some(ref health) = state.health {
+    if let Some(health) = &state.health {
         let detail = health.detail.as_deref().unwrap_or("");
         println!(
             "healthy: {} (attempts={}, latency_ms={}, detail={})",
             health.healthy, health.attempts, health.latency_ms, detail
         );
     }
-    if let Some(ref detail) = state.detail {
+    if let Some(detail) = &state.detail {
         println!("detail: {detail}");
     }
-    Ok(())
+}
+
+/// Print a successful verb's state and answer 0 — the action completed;
+/// the printed status names where the service landed.
+fn print_success(state: &ServiceState, json: bool) -> Result<u8, Failure> {
+    let status = ServiceStatus::classify(state);
+    if json {
+        emit_json(
+            true,
+            status.as_str(),
+            state.detail.as_deref(),
+            Some(state),
+            None,
+        );
+    } else {
+        print_state_line(state, status);
+    }
+    Ok(0)
+}
+
+/// The JSON contract: exactly one parseable object on stdout, on success
+/// and on error alike, with the fixed keys `ok`, `status`, `detail`,
+/// `state` (plus `lines` for logs). Zero progress chatter rides along —
+/// this function is the verb's only output in JSON mode — and zero
+/// secret values: every field is a class word, a path-bearing actionable
+/// message, or the OS's own words about the unit.
+fn emit_json(
+    ok: bool,
+    status: &str,
+    detail: Option<&str>,
+    state: Option<&ServiceState>,
+    lines: Option<&[String]>,
+) {
+    let mut value = serde_json::json!({
+        "ok": ok,
+        "status": status,
+        "detail": detail,
+        "state": state,
+    });
+    if let Some(lines) = lines {
+        value["lines"] = serde_json::Value::Array(
+            lines
+                .iter()
+                .map(|line| serde_json::Value::String(line.clone()))
+                .collect(),
+        );
+    }
+    match serde_json::to_string_pretty(&value) {
+        Ok(text) => println!("{text}"),
+        Err(err) => println!(
+            "{{\"ok\": false, \"status\": \"failed\", \"detail\": \"serializing output: {err}\", \"state\": null}}"
+        ),
+    }
 }
 
 fn parse_cli(args: &[String]) -> Result<CommandAction, String> {
@@ -337,6 +713,8 @@ fn parse_cli(args: &[String]) -> Result<CommandAction, String> {
         "uninstall" => parse_target(&args[1..]).map(CommandAction::Uninstall),
         "start" => parse_target(&args[1..]).map(CommandAction::Start),
         "stop" => parse_target(&args[1..]).map(CommandAction::Stop),
+        "restart" => parse_target(&args[1..]).map(CommandAction::Restart),
+        "register" => parse_target(&args[1..]).map(CommandAction::Register),
         "run" => parse_target(&args[1..]).map(CommandAction::Run),
         "status" => {
             parse_target(&args[1..]).map(|target| CommandAction::Status(StatusArgs { target }))
@@ -517,6 +895,7 @@ fn parse_logs(args: &[String]) -> Result<LogsArgs, String> {
     let mut data_dir = None;
     let mut lines = DEFAULT_LOG_LINES;
     let mut rotate = false;
+    let mut json = false;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -532,6 +911,7 @@ fn parse_logs(args: &[String]) -> Result<LogsArgs, String> {
                     .map_err(|_| format!("invalid integer for --lines: {raw:?}"))?;
             }
             "--rotate" => rotate = true,
+            "--json" => json = true,
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag:?} for logs")),
             positional => {
                 if name.is_some() {
@@ -548,6 +928,7 @@ fn parse_logs(args: &[String]) -> Result<LogsArgs, String> {
         data_dir,
         lines,
         rotate,
+        json,
     })
 }
 
@@ -570,27 +951,63 @@ fn parse_u32(raw: &str, flag: &str) -> Result<u32, String> {
         .map_err(|_| format!("invalid integer for {flag}: {raw:?}"))
 }
 
-fn print_usage() {
-    println!(
+fn usage_text() -> String {
+    format!(
         "hearthr {VERSION} — cross-platform user service manager\n\
          \n\
          USAGE:\n\
          \thearthr <SUBCOMMAND> [OPTIONS]\n\
          \n\
          SUBCOMMANDS:\n\
-         \tinstall     Register and start a service\n\
-         \tuninstall   Stop, unregister, and remove artifacts\n\
+         \tinstall     Render the artifacts, register with the OS, and start\n\
+         \tregister    Re-register a persisted service from its record and artifacts\n\
+         \t            (the repair for a registration the manager forgot); it never\n\
+         \t            invents a launch environment — missing artifacts means install\n\
+         \trestart     Safe bounce: the manager must attest the unit stopped before\n\
+         \t            anything starts, so a refused stop can never launch a second\n\
+         \t            instance (a refusal exits 10, and nothing was started)\n\
          \tstart       Start an installed service\n\
-         \tstop        Stop a running service\n\
+         \tstop        Stop a running service (a manager refusal is reported, never\n\
+         \t            swallowed as a stop that happened)\n\
          \trun         Launcher verb for installed artifacts: fetch the env\n\
          \t            provider's fresh values and exec the service app\n\
-         \tstatus      Show service registration, running, and health status\n\
+         \tstatus      Reconciled status in the stable vocabulary below\n\
          \tlogs        Tail or rotate service log files\n\
+         \tuninstall   Stop, unregister, and erase every artifact (idempotent)\n\
+         \tversion     Print the version\n\
+         \thelp        This text\n\
          \n\
-         \tTARGETING (for uninstall/start/stop/run/status/logs):\n\
+         \tTARGETING (for register/restart/start/stop/run/status/logs/uninstall):\n\
          \t--name <NAME>        Resolve default platform data directory for service\n\
          \t--data-dir <PATH>    Explicit service data directory\n\
-         \t--json               Emit JSON output (status/lifecycle commands)\n\
+         \t--json               Emit exactly one JSON object (success AND errors)\n\
+         \n\
+         \tSTATUS VOCABULARY (the \"status\" line / the JSON \"status\" field):\n\
+         \trunning | healthy | unhealthy | stopped | not_installed |\n\
+         \tstale_registration | repair_failed\n\
+         \n\
+         \tEXIT CODES:\n\
+         \t0   success — the verb completed; status running/healthy\n\
+         \t1   failed — the manager refused a start/stop/uninstall step\n\
+         \t2   invalid_arguments — nothing ran\n\
+         \t3   corrupt_state — the persisted record is unreadable; the\n\
+         \t    message names the repair\n\
+         \t4   manager_unavailable — no OS service manager here; no\n\
+         \t    service state is ever assumed from this\n\
+         \t5   not_installed — no registration at this target\n\
+         \t6   status: stopped (the status verb only)\n\
+         \t7   status: unhealthy (the status verb only)\n\
+         \t8   stale_registration — record and machine disagree; the\n\
+         \t    message names the repair\n\
+         \t9   repair_failed — the register repair was refused\n\
+         \t10  restart_failed — the stop was refused; no second instance\n\
+         \t    was launched\n\
+         \n\
+         \tJSON CONTRACT (--json): exactly one parseable object on stdout,\n\
+         \tsuccess and error alike —\n\
+         \t  {{\"ok\": bool, \"status\": \"<word>\", \"detail\": <string|null>,\n\
+         \t   \"state\": <object|null>}}   (logs adds \"lines\": [string])\n\
+         \tZero progress chatter, zero secret values.\n\
          \n\
          LOGS OPTIONS:\n\
          \t--lines, -n <N>      Number of trailing lines to print (default: 50)\n\
@@ -607,7 +1024,11 @@ fn print_usage() {
          \t--env-provider <CMD> Runtime env provider command\n\
         \t--launcher <PATH>    Stable per-user launcher the service starts on\n\
         \t                     every run when an env provider is configured\n"
-    );
+    )
+}
+
+fn print_usage() {
+    println!("{}", usage_text());
 }
 
 #[cfg(test)]
@@ -691,6 +1112,7 @@ mod tests {
                 data_dir: None,
                 lines: 20,
                 rotate: true,
+                json: false,
             })
         );
         assert!(matches!(
@@ -702,9 +1124,55 @@ mod tests {
             CommandAction::Stop(_)
         ));
         assert!(matches!(
+            parse_cli(&to_args(&["restart", "mydoor", "--json"])).unwrap(),
+            CommandAction::Restart(_)
+        ));
+        assert!(matches!(
+            parse_cli(&to_args(&["register", "--data-dir", "/srv/mydoor"])).unwrap(),
+            CommandAction::Register(_)
+        ));
+        assert!(matches!(
             parse_cli(&to_args(&["uninstall", "mydoor"])).unwrap(),
             CommandAction::Uninstall(_)
         ));
+    }
+
+    #[test]
+    fn usage_names_every_callable_command() {
+        let usage = usage_text();
+        for command in [
+            "install",
+            "register",
+            "restart",
+            "start",
+            "stop",
+            "run",
+            "status",
+            "logs",
+            "uninstall",
+            "version",
+            "help",
+        ] {
+            assert!(
+                usage
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(command)),
+                "usage must list {command:?} as a callable command:\n{usage}"
+            );
+        }
+        // The vocabulary and the exit table are part of the contract the
+        // help must carry.
+        for word in [
+            "not_installed",
+            "stale_registration",
+            "repair_failed",
+            "manager_unavailable",
+            "restart_failed",
+            "corrupt_state",
+            "invalid_arguments",
+        ] {
+            assert!(usage.contains(word), "usage must name {word:?}: {usage}");
+        }
     }
 
     #[test]
@@ -732,6 +1200,7 @@ mod tests {
             data_dir: Some(dir.path().to_path_buf()),
             lines: 10,
             rotate: true,
+            json: false,
         })
         .unwrap();
 

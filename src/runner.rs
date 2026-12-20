@@ -39,6 +39,44 @@ pub trait OsServiceRunner: Send + Sync {
     /// Whether the OS says the unit is up right now — executes its status
     /// probe, so it is only ever asked while installed.
     fn running(&self, spec: &ServiceSpec) -> bool;
+    /// The manager's full three-valued answer about the unit — up,
+    /// down, **not known**, or **did not answer at all**. Reconciliation
+    /// and the safe restart ride on this: a manager that did not answer
+    /// is never a `Down` (an unanswered unit may still be running, and
+    /// starting beside it is exactly the duplicate the lifecycle forbids),
+    /// and a manager that answers "I do not know this unit" beside
+    /// on-disk artifacts is a stale registration, not a stopped service.
+    /// The default derives the answer from the adapter's own installed
+    /// file and [`running`](Self::running) — adapters whose probe can
+    /// distinguish an unreachable manager or an unknown unit override
+    /// it and speak the full truth.
+    fn view(&self, spec: &ServiceSpec) -> ManagerView {
+        if self.installed(spec) {
+            if self.running(spec) {
+                ManagerView::Up
+            } else {
+                ManagerView::Down
+            }
+        } else {
+            ManagerView::Unknown
+        }
+    }
+}
+
+/// What the OS manager itself says about a unit right now — the answer
+/// [`OsServiceRunner::view`] reads out, and the input every
+/// reconciliation and safe-restart decision is made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagerView {
+    /// The manager knows the unit and says it is up (or coming up).
+    Up,
+    /// The manager knows the unit and says it is down.
+    Down,
+    /// The manager answered and does not know this unit at all.
+    Unknown,
+    /// The manager did not answer: the unit's state is unknown, and
+    /// unknown is never "stopped" and never a licence to start.
+    Unreachable,
 }
 
 /// The production probe behind [`detect`]: is `tool` an executable on
@@ -91,6 +129,14 @@ pub fn detect_os(
 /// The live adapter for lifecycle callers.
 pub(crate) fn runner() -> Option<Box<dyn OsServiceRunner>> {
     detect(tool_on_path, |path| path.exists())
+}
+
+/// Does this machine carry a service manager hearthr can drive? The
+/// lifecycle's precondition: its absence is an answer about the
+/// **machine**, never about a service's state — an unavailable manager
+/// must surface as an error, never be reported as `stopped`.
+pub fn runner_available() -> bool {
+    runner().is_some()
 }
 
 #[cfg(test)]

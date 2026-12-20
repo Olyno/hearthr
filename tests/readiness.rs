@@ -17,7 +17,9 @@ use hearthr::{wait_for_healthy, HealthStatus, Healthcheck, Service};
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// A configured per-attempt timeout far above every budget used here:
@@ -102,7 +104,10 @@ fn zero_budget_starts_no_probe() {
     );
     assert!(!tcp_status.healthy, "{tcp_status:?}");
     assert_eq!(tcp_status.attempts, 0, "zero budget must start no probe");
-    assert!(started.elapsed() < Duration::from_millis(100), "zero budget must return immediately");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "zero budget must return immediately"
+    );
 
     let http_status = wait_for_healthy(
         &Healthcheck::http(format!("http://{addr}/health")).timeout_secs(STALLED_TIMEOUT_SECS),
@@ -170,7 +175,10 @@ fn accept_and_hold_tcp_peer_answers_within_budget() {
     // The TCP probe measures the handshake: a peer that accepts and then
     // goes silent IS connectable, so the honest answer is healthy — and
     // it still lands on the first attempt, inside the budget.
-    assert!(status.healthy, "connect succeeded, expected healthy: {status:?}");
+    assert!(
+        status.healthy,
+        "connect succeeded, expected healthy: {status:?}"
+    );
     assert_eq!(status.attempts, 1);
     assert!(started.elapsed() < WALL_LIMIT, "{:?}", started.elapsed());
     // The accept thread lags the client-side handshake by design; the
@@ -210,7 +218,10 @@ fn descendant_holding_output_pipes_is_reaped_not_awaited() {
     let started = Instant::now();
     let status = wait_for_healthy(&config, BUDGET);
     let took = started.elapsed();
-    assert!(took < WALL_LIMIT, "pipe-holding descendant hung the probe: {took:?} {status:?}");
+    assert!(
+        took < WALL_LIMIT,
+        "pipe-holding descendant hung the probe: {took:?} {status:?}"
+    );
     assert!(status.healthy, "exit code 0 is healthy: {status:?}");
     assert_eq!(status.detail.as_deref(), Some("command_ok"));
     assert!(status.latency_ms < WALL_LIMIT.as_millis() as u64);
@@ -228,7 +239,10 @@ fn descendant_holding_output_pipes_is_reaped_not_awaited() {
         }
         thread::sleep(Duration::from_millis(30));
     }
-    assert!(gone, "the probe left its descendant holding the pipes alive");
+    assert!(
+        gone,
+        "the probe left its descendant holding the pipes alive"
+    );
 }
 
 #[test]
@@ -252,10 +266,7 @@ fn recovery_after_failed_attempts_succeeds_within_budget() {
 #[test]
 fn malformed_http_response_reports_safe_category() {
     let _serial = serial();
-    let (addr, _served) = http_responder(
-        "GARBAGE-LEAKED-BODY-LINE\r\nX-LEAKED: yes\r\n",
-        0,
-    );
+    let (addr, _served) = http_responder("GARBAGE-LEAKED-BODY-LINE\r\nX-LEAKED: yes\r\n", 0);
     let config = Healthcheck::http(format!("http://{addr}/health"))
         .timeout_secs(1)
         .interval_secs(STALLED_TIMEOUT_SECS);
@@ -279,12 +290,18 @@ fn secrets_never_ride_the_status() {
         0,
     );
     let url = format!("http://user:supersecret@{addr}/health?token=topsecret");
-    let ok = wait_for_healthy(&Healthcheck::http(&url).timeout_secs(2), Duration::from_secs(3));
+    let ok = wait_for_healthy(
+        &Healthcheck::http(&url).timeout_secs(2),
+        Duration::from_secs(3),
+    );
     assert!(ok.healthy, "userinfo must not break the probe: {ok:?}");
     assert_eq!(ok.detail.as_deref(), Some("http 200"));
 
     // …and a failing probe on the same URL must not quote it back.
-    let bad_url = format!("http://user:supersecret@{}/health?token=topsecret", refused_addr());
+    let bad_url = format!(
+        "http://user:supersecret@{}/health?token=topsecret",
+        refused_addr()
+    );
     let started = Instant::now();
     let bad = wait_for_healthy(
         &Healthcheck::http(&bad_url)
@@ -338,7 +355,10 @@ fn wait_for_running_waits_on_state_not_on_the_health_probe() {
     let running = service.wait_for_running(BUDGET);
     let took = started.elapsed();
     assert!(!running, "an uninstalled unit is not running");
-    assert!(took < WALL_LIMIT, "wait_for_running outlived its budget: {took:?}");
+    assert!(
+        took < WALL_LIMIT,
+        "wait_for_running outlived its budget: {took:?}"
+    );
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         0,
@@ -385,7 +405,10 @@ fn stalled_name_resolution_is_bounded() {
     let status = wait_for_healthy(&config, BUDGET);
     let took = started.elapsed();
     assert!(!status.healthy, "{status:?}");
-    assert!(took < WALL_LIMIT, "name resolution outlived the budget: {took:?}");
+    assert!(
+        took < WALL_LIMIT,
+        "name resolution outlived the budget: {took:?}"
+    );
     let detail = status.detail.clone().unwrap_or_default();
     assert!(
         detail.starts_with("dns_failed"),

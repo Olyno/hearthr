@@ -268,10 +268,7 @@ fn fetch_attempt(
             .code()
             .map(|code| code.to_string())
             .unwrap_or_else(|| format!("{}", exit));
-        return (
-            true,
-            Err(format!("env provider {program} exited {code}")),
-        );
+        return (true, Err(format!("env provider {program} exited {code}")));
     }
 
     let Ok(text) = String::from_utf8(stdout) else {
@@ -637,14 +634,17 @@ mod tests {
         let failing = EnvProviderCmd::new("sh", ["-c", "echo CANARY-STDERR-999 >&2; exit 3"]);
         let err = fetch_env_pairs(&failing).unwrap_err();
         assert!(err.contains("exited 3"), "{err}");
-        assert!(!err.contains("CANARY-STDERR-999"), "raw diagnostics echoed: {err}");
+        assert!(
+            !err.contains("CANARY-STDERR-999"),
+            "raw diagnostics echoed: {err}"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn a_timed_out_providers_whole_group_is_reaped() {
-        let stalling = EnvProviderCmd::new("sh", ["-c", "sleep 313131 & exec sleep 313131"])
-            .timeout_secs(1);
+        let stalling =
+            EnvProviderCmd::new("sh", ["-c", "sleep 313131 & exec sleep 313131"]).timeout_secs(1);
         let err = fetch_env_pairs(&stalling).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert_no_process("sleep 313131");

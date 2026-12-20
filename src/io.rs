@@ -28,6 +28,43 @@ pub fn exec(cmd: &Command) -> Result<String, String> {
     ))
 }
 
+/// The raw answer of a state probe: the exit status and both streams,
+/// so the caller can tell "the manager answered and said no" from "the
+/// manager did not answer at all" — a distinction `exec`'s binary
+/// Ok/Err collapses, and one the lifecycle's reconciliation law needs:
+/// an unanswered manager is never a stopped service. `None` means the
+/// tool could not even run, which is also an unanswered manager.
+pub(crate) struct Probe {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Probe {
+    /// The probe's words: the stream that carries them (stdout when it
+    /// said something, the complaint otherwise).
+    pub fn out(&self) -> &str {
+        if self.stdout.trim().is_empty() {
+            &self.stderr
+        } else {
+            &self.stdout
+        }
+    }
+}
+
+pub(crate) fn exec_probe(cmd: &Command) -> Option<Probe> {
+    let out = std::process::Command::new(&cmd.program)
+        .args(&cmd.args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(Probe {
+        ok: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
 // --- The files on disk -------------------------------------------------------
 
 /// Write one install file. Every replacement lands through an atomic

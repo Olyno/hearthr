@@ -75,8 +75,7 @@ pub(crate) fn spawn_and_log(spec: &ServiceSpec, mut command: Command) -> Result<
     for pump in pumps {
         let _ = pump.join();
     }
-    let status =
-        status.map_err(|err| format!("waiting for {}: {err}", spec.binary.display()))?;
+    let status = status.map_err(|err| format!("waiting for {}: {err}", spec.binary.display()))?;
     Ok(status.code().unwrap_or(1))
 }
 

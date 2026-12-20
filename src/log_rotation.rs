@@ -299,7 +299,10 @@ fn read_file_tail_lines(path: &Path, limit: usize) -> Result<Vec<String>, String
     // writer has not completed it, so it is not returned.
     let body_end = match window.last() {
         Some(&b'\n') => Some(window.len()),
-        _ => window.iter().rposition(|byte| *byte == b'\n').map(|at| at + 1),
+        _ => window
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|at| at + 1),
     };
     let Some(body_end) = body_end else {
         return Ok(Vec::new());
@@ -434,12 +437,12 @@ impl RotatingWriter {
                 self.reopen_now()
             }
             Err(err) if err.kind() == ErrorKind::NotFound => self.reopen_now(),
-            Err(err) => self
-                .reopen_now()
-                .map_err(|reopen_err| std::io::Error::other(format!(
+            Err(err) => self.reopen_now().map_err(|reopen_err| {
+                std::io::Error::other(format!(
                     "checking {}: {err}; reopening: {reopen_err}",
                     self.path.display()
-                ))),
+                ))
+            }),
         }
     }
 
@@ -667,7 +670,10 @@ mod tests {
         writer.flush().unwrap();
 
         // The new record followed the active path, not the renamed archive.
-        assert_eq!(std::fs::read_to_string(&active).unwrap(), "after-rotation\n");
+        assert_eq!(
+            std::fs::read_to_string(&active).unwrap(),
+            "after-rotation\n"
+        );
         assert_eq!(
             std::fs::read_to_string(rotated_log_path(&active, 1)).unwrap(),
             "kept\n"

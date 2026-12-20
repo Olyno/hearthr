@@ -63,11 +63,17 @@ let env = vec![("MYDOOR_TOKEN".to_string(), "s3cr3t".to_string())];
 let state = install(&spec, &env)?; // probes back: kind, unit, installed, running
 ```
 
-Lifecycle verbs: `install`, `uninstall`, `set_running`,
-`sync_launch_env` (re-render the environment and bounce only if up and
-allowed), `probe`, `installed`, `detect` (adapter for this machine,
-`None` on machines without a runner — the caller keeps supervising its
-child, the default posture).
+Lifecycle verbs: `install`, `uninstall`, `set_running`, `sync_launch_env`
+(re-render the environment and bounce only if up and allowed), `restart`
+(the safe bounce: the manager must attest the unit down before a start
+runs — a refused stop is a refusal, never a silent double launch),
+`register` (re-ask the manager from the record alone, the repair for a
+manager that forgot a registration), `reconcile_status` (the closed
+status vocabulary below, asked without writing anything), `probe`,
+`installed`, `detect` (adapter for this machine, `None` on machines
+without a runner — the caller keeps supervising its child, the default
+posture; `runner_available` is the same law as a yes/no for callers that
+must refuse rather than assume).
 
 `Service::load(data_dir)` rehydrates a handle from the spec file a
 previous install left behind — a second command of the same app drives
@@ -86,6 +92,10 @@ the service the first one installed without carrying the spec around.
 | `windows_env_drop` | env **names** excluded from the Windows wrapper only (they still land in the env file and the other adapters). cmd's `set "K=V"` grammar cannot promise some values verbatim; since 0.1 an unsafe value fails the install at preflight instead, so this list is the opt-out for names you know are unsafe or unneeded on Windows. |
 | `env_file` | the 0600 `launch.env` holding the launch environment as `KEY="value"` lines. On systemd the unit references it via `EnvironmentFile=` and re-reads it at every start (that's why the unit itself stays secret-free and world-readable); on every platform it is written, because it is the caller's re-render source of truth for `sync_launch_env` and repair. Uninstall removes it. |
 | `data_dir` | the per-service home the install owns: the spec file (`hearthr-service.json`, what `Service::load` rehydrates), the Windows artifacts (wrapper `.cmd`, task `.xml` — the scheduler keeps no readable copy), and the stderr log the launchd/Windows artifacts point into. Uninstall removes everything it wrote there. |
+| `healthcheck` | optional readiness/liveness probe (HTTP URL, TCP address, or command + argv, with interval/timeout/retries). It does not decide whether the service runs — it splits the manager's *up* answer into `healthy` and `unhealthy` for whoever asks `status`. |
+| `log_rotation` | optional bounded rotation for the service log: max bytes per file, max retained files, optional dedicated log dir. Every adapter steers the service's stderr into that log, and `logs` reads it from there. |
+| `env_provider_cmd` | optional leased-environment provider: a command + argv run at launch time whose stdout is the `KEY=VALUE` lease for this start. Its values never enter a unit file, plist, task XML, or the persisted record. |
+| `launcher` | the executable the OS starts on every launch while a provider is configured: it fetches the lease afresh and hands the app the values in memory (for a CLI install, `hearthr run --data-dir <dir>` itself). Unused without a provider — that service launches the app directly, as it always has. |
 
 The final command line is `binary + args + unix_args` on unix and
 `binary + args + windows_args` on Windows. Secrets never ride argv —
@@ -94,6 +104,103 @@ environment itself (never stored by the crate, arriving as pairs at
 every install/sync), and the restart policy (fixed law per adapter:
 `Restart=on-failure` + rate ceiling, `KeepAlive` +
 `ThrottleInterval`, `RestartOnFailure` — not a knob).
+
+## The CLI: `hearthr` as a command
+
+The same laws, addressable from a shell. A target is named by
+`--data-dir <dir>` or by bare name (`mydoor`), which resolves the
+platform's default data home — the same rule `Service::default_data_dir`
+applies, so install by name and follow-up by name find the same record.
+
+| verb | what it does |
+| --- | --- |
+| `install <name> --program <path> [--arg …] [--env K=V …] [--env-provider <prog> [--env-provider-arg …]] [--launcher <path>] [--healthcheck-http/-tcp/-cmd …] [--log-dir/-max-bytes/-max-files …] [--data-dir <dir> …]` | render the artifacts, register them, and start the unit. With a provider configured, the unit names the launcher, not the app, and no lease value is rendered anywhere. |
+| `start` / `stop` | ask the manager to bring the unit up / down. |
+| `restart` | the safe bounce. Up: the stop must complete (a refused stop ends the restart right there — no start was attempted, no second instance exists); down or unknown: exactly one start. Never a duplicate launch. |
+| `register` | re-ask the manager from the record and artifacts already on disk — the repair for a manager that forgot the unit. It cannot invent secrets, so when the artifacts themselves are gone it refuses and points at `install`. |
+| `run` | the launcher verb the provider units name: fetch a fresh lease and hand this process over to the app (values never touch argv or a file). |
+| `status` | the reconciled verdict — see the vocabulary below — with the live facts under it. Read-only. |
+| `logs [--lines N] [--rotate]` | read the service log's tail — every adapter steers the service's stderr into that file; `--rotate` rotates now on request. |
+| `uninstall` | unregister and erase every trace of the launch environment. Idempotent: a target already uninstalled is the clean slate it asked for. |
+| `help` / `version` | usage / version. |
+
+### The status vocabulary
+
+`status` answers one word from a closed set, and says it the same way in
+prose, in JSON, and in the exit code:
+
+| word | meaning |
+| --- | --- |
+| `running` | registered, up, no healthcheck contradicts it. |
+| `healthy` / `unhealthy` | up, and the configured healthcheck passes / fails. |
+| `stopped` | registered with the manager, currently down. |
+| `not_installed` | nothing is registered at this target. |
+| `stale_registration` | the record and the machine disagree — artifacts erased, the manager forgot the unit, or a refused unregister left its retry record. The answer names the repair (`install`, `register`, or finishing the `uninstall`). |
+| `repair_failed` | a `register` repair ran and the manager refused it. |
+
+A machine with **no service manager** answers none of these. Absence of
+a manager is a refusal (`manager_unavailable`), never a state — least of
+all "stopped" — and where no manager exists the app keeps its own child
+supervision.
+
+### The `--json` contract and the exit codes
+
+With `--json`, every verb — success and failure alike, even an argument
+refusal — prints **exactly one** parseable JSON object on stdout:
+
+```json
+{ "ok": true, "status": "running", "detail": null, "state": { "kind": "systemd-user", "unit": "mydoor.service", "installed": true, "running": true, "health": null, "detail": null } }
+```
+
+`logs --json` adds a `lines` array; verbs that act answer with the state
+they landed in. On success nothing else rides stdout and stderr is
+silent; on failure the same object lands on stdout and one `error:` line
+(the actionable message) rides stderr. Messages name paths, verbs, and
+the OS's own words — never a secret value.
+
+The exit code is a stable class table:
+
+| code | class | meaning |
+| --- | --- | --- |
+| 0 | success | the verb did its thing (`status`: `running`/`healthy`). |
+| 1 | `failed` | the manager or an I/O step refused. |
+| 2 | `invalid_arguments` | nothing ran. |
+| 3 | `corrupt_state` | the persisted record is unreadable. |
+| 4 | `manager_unavailable` | no service manager here, or it did not answer — never reported as any state. |
+| 5 | `not_installed` | nothing registered at the target. |
+| 6 | `stopped` | `status` only: registered, down. |
+| 7 | `unhealthy` | `status` only: up but the healthcheck fails. |
+| 8 | `stale_registration` | record and machine disagree; the message names the repair. |
+| 9 | `repair_failed` | `register` ran and the manager refused. |
+| 10 | `restart_failed` | the restart's stop was refused — guaranteed no second instance was launched. |
+
+### Static environment vs leased environment
+
+Two ways the launch environment arrives, and they differ exactly where
+secrets live. **Static** (`--env K=V`): the pairs are rendered at
+install time into the 0600 env file (systemd references it by path;
+launchd/Windows render it inline into their own 0600 artifacts), and
+`sync_env` re-renders and bounces. **Leased** (`--env-provider`): a
+command runs at *launch* time through the launcher (`hearthr run`), and
+its output lives only in the launched process's memory — no unit, plist,
+task XML, spec file, or log ever holds a lease value, and every restart
+picks up the current lease without a re-render. A configured healthcheck
+and the log-rotation policy are per-service options either way.
+
+### Migration notes
+
+A record written by 0.1 loads unchanged under 0.2: every 0.2 spec
+addition (`healthcheck`, `log_rotation`, `env_provider_cmd`, `launcher`)
+is an optional field that defaults to absent at load time, and a record
+without them installs, runs, and uninstalls exactly as it always did —
+no re-install required to stay manageable. The 0.2 additions are
+per-service options chosen at `install` time (CLI flags or builder
+methods); nothing an older install left behind changes behavior, and no
+0.1 verb, flag, or file layout was removed. What 0.2 adds on top: the
+`register` and `restart` verbs, name-addressed targets, reconciliation
+as the `status` answer, and the `--json` / exit-code contract above —
+all of them new surface, none of them a change to what a spec file
+means.
 
 ## What this crate deliberately is not
 
@@ -122,11 +229,16 @@ every install/sync), and the restart policy (fixed law per adapter:
 
 ## Tests and CI
 
-`cargo test` runs 42 unit tests plus 2 doc examples (builder name
+`cargo test` runs 105 unit tests plus 2 doc examples (builder name
 derivation and overrides, unit/plist/wrapper content grammar, quoting
 survival, preflight rejection of what a platform grammar cannot carry,
-lifecycle ordering through an injected recorder, detection
-branches per named OS, file modes on unix). CI gates `fmt --check`,
+lifecycle ordering through an injected recorder, detection branches per
+named OS, file modes on unix) and the Linux subprocess integration
+suites: the recoverable lifecycle against a manager shim, the full CLI
+contract against a **stateful** fake manager (every verb, every status
+word, every exit code, one JSON object per answer, and the duplicate-
+launch law proven from the manager's own call log), provider-launch
+leases, readiness, and live logs. CI gates `fmt --check`,
 `clippy -D warnings`, and `test` on ubuntu + macOS + windows.
 
 ## Provenance

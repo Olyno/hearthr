@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::io::{env_to_text, remove_quiet, write_file, write_secret_file};
 use crate::lock::ServiceLock;
-use crate::runner::OsServiceRunner;
+use crate::runner::{ManagerView, OsServiceRunner};
 use crate::spec::{Command, ServiceSpec, ServiceState};
 use crate::validate::{self, SpecFileError};
 
@@ -89,7 +89,12 @@ pub fn uninstall(spec: &ServiceSpec) -> Result<ServiceState, String> {
     let _lock = ServiceLock::acquire(&spec.data_dir)?;
     let mut exec = crate::io::exec;
     uninstall_with(&*runner, spec, &mut exec)?;
-    Ok(status_line(&*runner, spec, Some("uninstalled".into()), true))
+    Ok(status_line(
+        &*runner,
+        spec,
+        Some("uninstalled".into()),
+        true,
+    ))
 }
 
 /// Start or stop the installed service — the caller's manual control over
@@ -103,6 +108,380 @@ pub fn set_running(spec: &ServiceSpec, on: bool) -> Result<ServiceState, String>
     let mut exec = crate::io::exec;
     let detail = set_running_with(&*runner, spec, on, &mut exec)?;
     Ok(status_line(&*runner, spec, detail, true))
+}
+
+/// The reconciled answer "what is this service, right now?" — one of a
+/// closed vocabulary every consumer (human or automation) branches on
+/// instead of parsing messages. `Running`/`Healthy` and `Unhealthy`/
+/// `Stopped` split the up answer by the configured healthcheck;
+/// `NotInstalled` means the target holds no registration; the two drift
+/// classes say the record and the machine disagree —
+/// `StaleRegistration` (artifacts erased or the manager forgot the
+/// unit, and reconciliation can see it) and `RepairFailed` (a repair
+/// was attempted and the manager refused it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceStatus {
+    /// Registered, up, no healthcheck configured (so nothing contradicts it).
+    Running,
+    /// Registered, up, and the configured healthcheck passes.
+    Healthy,
+    /// Registered and up, but the configured healthcheck fails.
+    Unhealthy,
+    /// Registered with the manager, currently not running.
+    Stopped,
+    /// Nothing is registered for this target.
+    NotInstalled,
+    /// The persisted record and the manager/artifacts disagree: artifacts
+    /// are gone, the manager forgot the registration, or a refused
+    /// unregister left its retry record standing.
+    StaleRegistration,
+    /// A reconciliation repair (`register`) ran and the manager refused
+    /// it — the drift is real and the repair did not land.
+    RepairFailed,
+}
+
+impl ServiceStatus {
+    /// The stable wire/human name (matches the serde spelling).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ServiceStatus::Running => "running",
+            ServiceStatus::Healthy => "healthy",
+            ServiceStatus::Unhealthy => "unhealthy",
+            ServiceStatus::Stopped => "stopped",
+            ServiceStatus::NotInstalled => "not_installed",
+            ServiceStatus::StaleRegistration => "stale_registration",
+            ServiceStatus::RepairFailed => "repair_failed",
+        }
+    }
+
+    /// The `status` verb's deterministic exit-code half: the state class
+    /// speaks through the process exit code so automation can branch
+    /// without reading a body. Lifecycle verbs answer 0 on success and
+    /// their failure class otherwise (see the CLI usage text for the
+    /// whole table).
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            ServiceStatus::Running | ServiceStatus::Healthy => 0,
+            ServiceStatus::Stopped => 6,
+            ServiceStatus::NotInstalled => 5,
+            ServiceStatus::Unhealthy => 7,
+            ServiceStatus::StaleRegistration => 8,
+            ServiceStatus::RepairFailed => 9,
+        }
+    }
+
+    /// The verdict a fresh [`ServiceState`] line answers with — the
+    /// lifecycle verbs run this over the state they probed after their
+    /// pass, so every verb's result carries the same vocabulary.
+    pub fn classify(state: &ServiceState) -> ServiceStatus {
+        if !state.installed {
+            return ServiceStatus::NotInstalled;
+        }
+        if !state.running {
+            return ServiceStatus::Stopped;
+        }
+        match state.health.as_ref() {
+            Some(h) if h.healthy => ServiceStatus::Healthy,
+            Some(_) => ServiceStatus::Unhealthy,
+            None => ServiceStatus::Running,
+        }
+    }
+}
+
+impl std::fmt::Display for ServiceStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The status verb's report: the reconciled verdict beside the raw facts
+/// it was reconciled from.
+pub struct StatusReport {
+    /// The closed-vocabulary verdict.
+    pub status: ServiceStatus,
+    /// The same facts [`probe`] answers with, with the drift note (when
+    /// there is drift) carried as `detail`.
+    pub state: ServiceState,
+}
+
+/// The reconciled status of the install in `spec`'s data dir: the
+/// manager's live answer asked through [`OsServiceRunner::running`] and
+/// [`OsServiceRunner::view`], checked against the artifact
+/// presence and the persisted record's unfinished business (the retry
+/// record a refused unregister leaves). Read-only — it writes nothing.
+/// A machine without a runner is the caller's error to report (see
+/// [`crate::runner_available`]), never a `Stopped` answer.
+pub fn reconcile_status(spec: &ServiceSpec) -> Result<StatusReport, LifecycleError> {
+    let runner = crate::runner::runner().ok_or(LifecycleError::NoManager)?;
+    reconcile_with(&*runner, spec)
+}
+
+pub(crate) fn reconcile_with(
+    runner: &dyn OsServiceRunner,
+    spec: &ServiceSpec,
+) -> Result<StatusReport, LifecycleError> {
+    // The drift verdict is derivable from the files alone: an unfinished
+    // unregister or erased artifacts is drift whatever the manager
+    // answers. The manager's live answer is only owed when the files
+    // claim a live install — and there, silence is a refusal to answer,
+    // never a `Stopped`.
+    if retry_file(spec).is_file() {
+        return Ok(stale_report(
+            runner,
+            spec,
+            format!(
+                "the manager refused an earlier unregister and its retry record stands in \
+                 {}; finish it with `hearthr uninstall --data-dir {}`",
+                spec.data_dir.display(),
+                spec.data_dir.display()
+            ),
+        ));
+    }
+    if !runner.installed(spec) {
+        return Ok(stale_report(
+            runner,
+            spec,
+            format!(
+                "the persisted record stands but the manager's artifact files are gone — \
+                 re-create them with `hearthr install --data-dir {} …` (the launch \
+                 environment they were rendered from is never stored here)",
+                spec.data_dir.display()
+            ),
+        ));
+    }
+    let view = runner.view(spec);
+    if view == ManagerView::Unreachable {
+        return Err(LifecycleError::ManagerUnreachable(format!(
+            "the {} manager did not answer about {}: its state is unknown, and unknown is \
+             never reported as \"stopped\" — repair the manager (the systemd user session, \
+             the launchd domain, the Task Scheduler service) and ask again",
+            runner.name(),
+            unit_name(runner, spec)
+        )));
+    }
+    if view == ManagerView::Unknown {
+        return Ok(stale_report(
+            runner,
+            spec,
+            format!(
+                "the artifact files stand on disk but the manager does not acknowledge {} — \
+                 the manager forgot the registration; re-register from the record with \
+                 `hearthr register --data-dir {}`",
+                unit_name(runner, spec),
+                spec.data_dir.display()
+            ),
+        ));
+    }
+    let up = view == ManagerView::Up;
+    let health = match (up, spec.healthcheck.as_ref()) {
+        (true, Some(healthcheck)) => Some(crate::healthcheck::check_health_once(healthcheck)),
+        _ => None,
+    };
+    let status = if up {
+        match health.as_ref() {
+            Some(h) if h.healthy => ServiceStatus::Healthy,
+            Some(_) => ServiceStatus::Unhealthy,
+            None => ServiceStatus::Running,
+        }
+    } else {
+        ServiceStatus::Stopped
+    };
+    let mut state = status_line(
+        runner, spec, None,
+        // The health probe already ran above for the up case; the state
+        // line carries that same answer, not a second probe.
+        false,
+    );
+    // The `view` answer is finer than the exit-code `running` probe (an
+    // `activating` unit is up for every lifecycle purpose); the state
+    // line carries the verdict's own facts.
+    state.running = up;
+    state.health = health;
+    Ok(StatusReport { status, state })
+}
+
+fn stale_report(runner: &dyn OsServiceRunner, spec: &ServiceSpec, detail: String) -> StatusReport {
+    StatusReport {
+        status: ServiceStatus::StaleRegistration,
+        state: status_line(runner, spec, Some(detail), false),
+    }
+}
+
+/// Why a reconciled lifecycle verb refused, typed so the process exit
+/// code and the `--json` status word follow the documented table instead
+/// of a string match. `ManagerUnreachable` is deliberately its own
+/// class: an unanswered manager is an answer about the *machine*, and
+/// the verbs refuse rather than invent a service state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LifecycleError {
+    /// No OS service runner on this machine at all.
+    NoManager,
+    /// A runner is installed but did not answer about the unit; nothing
+    /// is assumed about the service's state.
+    ManagerUnreachable(String),
+    /// Nothing is registered at this target.
+    NotInstalled(String),
+    /// The record and the machine disagree; the message names the repair.
+    StaleRegistration(String),
+    /// The manager refused the verb's step (stop/start/registration).
+    Refused(String),
+    /// Validation, filesystem, or lock failure — nothing was assumed.
+    Failed(String),
+}
+
+impl LifecycleError {
+    /// The actionable message — paths and the manager's own words, never
+    /// a secret value.
+    pub fn message(&self) -> &str {
+        match self {
+            LifecycleError::NoManager => {
+                "this machine has no OS service manager hearthr can drive (systemd user, \
+                 launchd, or Task Scheduler); nothing about the service's state is answered \
+                 from here — least of all \"stopped\" — and where no manager exists the app \
+                 keeps its own child supervision"
+            }
+            LifecycleError::ManagerUnreachable(msg)
+            | LifecycleError::NotInstalled(msg)
+            | LifecycleError::StaleRegistration(msg)
+            | LifecycleError::Refused(msg)
+            | LifecycleError::Failed(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for LifecycleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for LifecycleError {}
+
+/// Restart the installed service without ever doubling it. The
+/// stop-then-swallow-then-start shape is exactly what this forbids: a
+/// manager that refuses the stop must not be answered with a start,
+/// because whatever the refusal protected is still running and a start
+/// would stack a second instance beside it. So the law is:
+///
+/// - the manager's full [`view`](OsServiceRunner::view) is asked first,
+///   and one that **did not answer** refuses the verb (an unanswered
+///   unit may still be running; starting beside it is the duplicate);
+/// - a unit the manager says is **up** must be attested down before
+///   anything starts: a refused stop — strict or swallowed by a lenient
+///   step that still left the unit up — ends the verb before any start
+///   command;
+/// - a unit answered **down** or **unknown** starts once, plainly: a
+///   manager that cannot host a live unit cannot be duplicated;
+/// - the artifact must be on disk: restarting into a registration the
+///   OS never sees would launch a process nothing supervises.
+pub fn restart(spec: &ServiceSpec) -> Result<ServiceState, LifecycleError> {
+    let runner = crate::runner::runner().ok_or(LifecycleError::NoManager)?;
+    let _gate = lifecycle_gate();
+    let _lock = ServiceLock::acquire(&spec.data_dir).map_err(LifecycleError::Failed)?;
+    let mut exec = crate::io::exec;
+    let detail = restart_with(&*runner, spec, &mut exec)?;
+    Ok(status_line(&*runner, spec, detail, true))
+}
+
+pub(crate) fn restart_with(
+    runner: &dyn OsServiceRunner,
+    spec: &ServiceSpec,
+    on: &mut Run<'_>,
+) -> Result<Option<String>, LifecycleError> {
+    validate::validate_spec(spec).map_err(LifecycleError::Failed)?;
+    if !runner.installed(spec) {
+        return Err(LifecycleError::StaleRegistration(format!(
+            "the manager's artifact for this service is not on disk — a restart here \
+             could start a process nothing supervises; repair the registration first \
+             (see `hearthr status --data-dir {}` for the drift and its repair)",
+            spec.data_dir.display()
+        )));
+    }
+    let view = runner.view(spec);
+    if view == ManagerView::Unreachable {
+        return Err(LifecycleError::ManagerUnreachable(format!(
+            "the {} manager did not answer about {}: restarting into an unanswered state \
+             could stack a second instance beside a unit that may still be running — \
+             nothing was started",
+            runner.name(),
+            unit_name(runner, spec)
+        )));
+    }
+    rotate_logs(spec).map_err(LifecycleError::Failed)?;
+    if view == ManagerView::Up {
+        // Up: it must be attested down before anything starts. A strict
+        // refusal ends here; a tolerated step that still left the unit
+        // up ends right after it. Either way the start never ran.
+        let detail = run_all(&runner.stop_cmds(spec), on).map_err(|err| {
+            LifecycleError::Refused(format!(
+                "{err}; the restart stopped at the stop request — no start was attempted \
+                 and no second instance exists"
+            ))
+        })?;
+        if runner.running(spec) {
+            return Err(LifecycleError::Refused(format!(
+                "the manager answered the stop sequence but still reports {} running: the \
+                 restart ended before any start — no second instance was launched (the \
+                 stop refusal above is the cause to resolve)",
+                unit_name(runner, spec)
+            )));
+        }
+        run_all(&runner.start_cmds(spec), on)
+            .map(|start_detail| start_detail.or(detail))
+            .map_err(|err| {
+                LifecycleError::Refused(format!(
+                    "{err}; the start was refused — the service was left as the stop \
+                     left it, and nothing was duplicated"
+                ))
+            })
+    } else {
+        // Down or Unknown: the manager cannot be hosting a live unit,
+        // so a single start duplicates nothing.
+        run_all(&runner.start_cmds(spec), on).map_err(|err| {
+            LifecycleError::Refused(format!(
+                "{err}; the start was refused — the service is unchanged"
+            ))
+        })
+    }
+}
+
+/// Re-register the persisted service with the manager from the record
+/// and artifacts already on disk — the repair half of reconciliation for
+/// a registration the manager forgot (a scheduler that lost the task, a
+/// daemon that never got the reload). It cannot invent the launch
+/// environment (secrets are never stored in the record), so when the
+/// artifact files themselves are gone it refuses and points at
+/// [`install`], the only verb that carries the env pairs.
+pub fn register(spec: &ServiceSpec) -> Result<ServiceState, LifecycleError> {
+    let runner = crate::runner::runner().ok_or(LifecycleError::NoManager)?;
+    let _gate = lifecycle_gate();
+    let _lock = ServiceLock::acquire(&spec.data_dir).map_err(LifecycleError::Failed)?;
+    let mut exec = crate::io::exec;
+    let detail = register_with(&*runner, spec, &mut exec)?;
+    Ok(status_line(&*runner, spec, detail, true))
+}
+
+pub(crate) fn register_with(
+    runner: &dyn OsServiceRunner,
+    spec: &ServiceSpec,
+    run: &mut Run<'_>,
+) -> Result<Option<String>, LifecycleError> {
+    validate::validate_spec(spec).map_err(LifecycleError::Failed)?;
+    crate::lock::prune_leftovers(&spec.data_dir);
+    if !runner.installed(spec) {
+        return Err(LifecycleError::StaleRegistration(format!(
+            "the manager's artifact files are gone; re-registering re-asks the manager \
+             about what is on disk, and nothing is — run `hearthr install --data-dir {} …` \
+             with the env pairs to render them again",
+            spec.data_dir.display()
+        )));
+    }
+    run_all(&runner.install_cmds(spec), run).map_err(|err| {
+        LifecycleError::Refused(format!(
+            "{err}; the manager refused the repair registration"
+        ))
+    })
 }
 
 /// Rotate the active service log file if `spec.log_rotation` is configured
@@ -414,13 +793,19 @@ pub(crate) fn install_with(
     let files = runner.install_files(spec, env);
     let prior = Prior::capture(spec, &files);
     if let Err(err) = write_install_files(spec, env, &files) {
-        return Err(prior.rollback(&format!("{err}; the install could not write its files"), spec));
+        return Err(prior.rollback(
+            &format!("{err}; the install could not write its files"),
+            spec,
+        ));
     }
     if let Err(err) = rotate_logs(spec) {
         return Err(prior.rollback(&format!("{err}; the install stopped at log rotation"), spec));
     }
     if let Err(err) = run_all(&runner.install_cmds(spec), run) {
-        return Err(prior.rollback(&format!("{err}; the manager refused the registration"), spec));
+        return Err(prior.rollback(
+            &format!("{err}; the manager refused the registration"),
+            spec,
+        ));
     }
     Ok(())
 }
@@ -463,8 +848,10 @@ impl Prior {
     /// previous install restored, or the fresh install left clean.
     fn rollback(&self, cause: &str, spec: &ServiceSpec) -> String {
         let had_previous = self.entries.iter().any(|(_, prev, _)| prev.is_some());
-        let restore_err = self.entries.iter().try_fold((), |(), (path, prev, secret)| {
-            match prev {
+        let restore_err = self
+            .entries
+            .iter()
+            .try_fold((), |(), (path, prev, secret)| match prev {
                 Some(text) if *secret => write_secret_file(path, text),
                 Some(text) => write_file(&crate::spec::ServiceFile {
                     path: path.clone(),
@@ -472,8 +859,7 @@ impl Prior {
                     secret: false,
                 }),
                 None => remove_quiet(path),
-            }
-        });
+            });
         match restore_err {
             Ok(()) if had_previous => format!(
                 "{cause}; the previous install was restored intact — it keeps running \
@@ -587,7 +973,21 @@ pub(crate) fn set_running_with(
     } else {
         runner.stop_cmds(spec)
     };
-    run_all(&cmds, run)
+    let detail = run_all(&cmds, run)?;
+    if !on && runner.running(spec) {
+        // A stop the manager's own sequence swallowed (its steps are
+        // lenient where "was not running" is a clean slate) is only a
+        // clean slate if the unit is actually down afterwards — a live
+        // unit behind tolerated steps is a refusal, heard now and never
+        // filed as a stop that happened.
+        return Err(
+            "the stop sequence completed but the manager still reports the unit \
+             running: the stop was refused, not performed — resolve the refusal and \
+             stop again"
+                .to_string(),
+        );
+    }
+    Ok(detail)
 }
 
 pub(crate) fn sync_with(
@@ -618,17 +1018,21 @@ pub(crate) fn sync_with(
     Ok(())
 }
 
+fn unit_name(runner: &dyn OsServiceRunner, spec: &ServiceSpec) -> String {
+    match runner.name() {
+        "systemd-user" => spec.id.systemd.clone(),
+        "launchd" => spec.id.launchd.clone(),
+        _ => spec.id.windows.clone(),
+    }
+}
+
 fn status_line(
     runner: &dyn OsServiceRunner,
     spec: &ServiceSpec,
     detail: Option<String>,
     with_health: bool,
 ) -> ServiceState {
-    let unit = match runner.name() {
-        "systemd-user" => spec.id.systemd.clone(),
-        "launchd" => spec.id.launchd.clone(),
-        _ => spec.id.windows.clone(),
-    };
+    let unit = unit_name(runner, spec);
     let is_installed = runner.installed(spec);
     let is_up = is_installed && runner.running(spec);
     let health = match (is_up && with_health, spec.healthcheck.as_ref()) {
@@ -1102,7 +1506,10 @@ mod tests {
         let record = retry_file(&spec);
         let record_text = std::fs::read_to_string(&record).unwrap();
         assert!(record_text.contains("mydoor.service"), "{record_text}");
-        assert!(!record_text.contains("s3cr3t"), "the record must be non-secret");
+        assert!(
+            !record_text.contains("s3cr3t"),
+            "the record must be non-secret"
+        );
         // The record keeps the data dir drivable, and the retry finishes
         // the job and takes the record with it.
         assert_eq!(read_spec(&spec.data_dir).unwrap(), spec);
@@ -1118,7 +1525,10 @@ mod tests {
         std::fs::write(dir.path().join("hearthr-service.json"), "{not json").unwrap();
         let err = crate::orchestration::load_spec(dir.path()).unwrap_err();
         assert!(matches!(err, SpecFileError::Corrupt { .. }), "{err}");
-        assert!(err.to_string().contains("repair"), "the refusal names the repair");
+        assert!(
+            err.to_string().contains("repair"),
+            "the refusal names the repair"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1380,5 +1790,313 @@ mod tests {
         assert_eq!(redacted[0].key, "LEASED_SECRET");
         assert_eq!(redacted[0].value, crate::env_provider::REDACTED_VALUE);
         assert!(!format!("{redacted:?}").contains("very-sensitive-token"));
+    }
+
+    // --- reconciliation, safe restart, and the repair verb ---------------
+
+    /// The install stands, the unit is up, and the manager **refuses**
+    /// the stop: the restart ends at the refusal and no start command
+    /// is ever handed to the executor — the duplicate-process law the
+    /// verb exists to keep.
+    #[test]
+    fn restart_refused_stop_never_starts_a_second_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+        install_with(
+            &RunningFakeRunner,
+            &svc_spec,
+            &[],
+            &mut Recorder::new().run(),
+        )
+        .unwrap();
+
+        let angry = Recorder::failing("stop");
+        let err = restart_with(&RunningFakeRunner, &svc_spec, &mut angry.run())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refused") || err.contains("stopped at the stop request"),
+            "{err}"
+        );
+        assert!(
+            err.contains("no start") || err.contains("no second instance"),
+            "{err}"
+        );
+        let seen = angry.seen();
+        assert!(seen.iter().any(|c| c.contains("stop")), "{seen:?}");
+        assert!(
+            !seen.iter().any(|c| c.contains("start")),
+            "a refused stop was answered with a start — duplicate risk: {seen:?}"
+        );
+    }
+
+    /// The lenient-stop shape (launchd's kill+bootout, the scheduler's
+    /// tolerated end): every step is answered "fine" and yet the unit
+    /// is still up. The state verification hears that as the refusal it
+    /// is, and the restart stops before any start.
+    #[test]
+    fn a_stop_that_changed_nothing_is_heard_as_a_refusal_not_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+        install_with(
+            &RunningFakeRunner,
+            &svc_spec,
+            &[],
+            &mut Recorder::new().run(),
+        )
+        .unwrap();
+
+        let rec = Recorder::new();
+        let err = restart_with(&RunningFakeRunner, &svc_spec, &mut rec.run())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("still reports"), "{err}");
+        assert!(err.contains("no second instance"), "{err}");
+        let seen = rec.seen();
+        assert!(
+            !seen.iter().any(|c| c.contains("start")),
+            "start ran behind a unit that never went down: {seen:?}"
+        );
+
+        // The same law guards a plain stop.
+        let rec = Recorder::new();
+        let err =
+            set_running_with(&RunningFakeRunner, &svc_spec, false, &mut rec.run()).unwrap_err();
+        assert!(err.contains("refused, not performed"), "{err}");
+    }
+
+    #[test]
+    fn restart_of_a_confirmed_down_service_starts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+        let boot = Recorder::new();
+        install_with(&FakeRunner, &svc_spec, &[], &mut boot.run()).unwrap();
+
+        let rec = Recorder::new();
+        restart_with(&FakeRunner, &svc_spec, &mut rec.run()).unwrap();
+        // The unit answers down (FakeRunner::running is false): no stop
+        // is needed — a start behind a down unit cannot duplicate.
+        assert_eq!(rec.seen(), vec!["fakectl start".to_string()]);
+    }
+
+    #[test]
+    fn restart_into_a_missing_artifact_is_refused_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+        let rec = Recorder::new();
+        let err = restart_with(&FakeRunner, &svc_spec, &mut rec.run())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("artifact"), "{err}");
+        assert!(rec.seen().is_empty(), "nothing may run: {:?}", rec.seen());
+    }
+
+    #[test]
+    fn register_re_asks_the_manager_from_the_record_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+        install_with(&FakeRunner, &svc_spec, &[], &mut Recorder::new().run()).unwrap();
+
+        let rec = Recorder::new();
+        register_with(&FakeRunner, &svc_spec, &mut rec.run()).unwrap();
+        assert_eq!(rec.seen(), vec!["fakectl enable".to_string()]);
+    }
+
+    #[test]
+    fn register_refuses_when_the_artifacts_are_gone_and_names_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+        install_with(&FakeRunner, &svc_spec, &[], &mut Recorder::new().run()).unwrap();
+        std::fs::remove_file(dir.path().join("data/fake.unit")).unwrap();
+
+        let rec = Recorder::new();
+        let err = register_with(&FakeRunner, &svc_spec, &mut rec.run())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("install"),
+            "the refusal names the repair: {err}"
+        );
+        assert!(rec.seen().is_empty());
+    }
+
+    #[test]
+    fn a_refused_repair_registration_is_heard_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+        install_with(&FakeRunner, &svc_spec, &[], &mut Recorder::new().run()).unwrap();
+
+        let angry = Recorder::failing("enable");
+        let err = register_with(&FakeRunner, &svc_spec, &mut angry.run())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refused the repair registration"), "{err}");
+    }
+
+    #[test]
+    fn reconcile_reads_stopped_running_and_the_drift_classes_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+
+        // Nothing installed: the unit file is absent, so the record's
+        // own install law says the drift class — this data dir was
+        // never installed.
+        let report = reconcile_with(&FakeRunner, &svc_spec).unwrap();
+        assert_eq!(report.status, ServiceStatus::StaleRegistration);
+        assert!(!report.state.installed);
+
+        install_with(&FakeRunner, &svc_spec, &[], &mut Recorder::new().run()).unwrap();
+
+        // Installed, answered down.
+        let report = reconcile_with(&FakeRunner, &svc_spec).unwrap();
+        assert_eq!(report.status, ServiceStatus::Stopped);
+        assert!(report.state.installed);
+        assert!(!report.state.running);
+
+        // Installed, answered up, no healthcheck configured.
+        let report = reconcile_with(&RunningFakeRunner, &svc_spec).unwrap();
+        assert_eq!(report.status, ServiceStatus::Running);
+        assert!(report.state.running);
+
+        // The artifact file vanishes behind the record: stale, and the
+        // detail names the repair.
+        std::fs::remove_file(dir.path().join("data/fake.unit")).unwrap();
+        let report = reconcile_with(&FakeRunner, &svc_spec).unwrap();
+        assert_eq!(report.status, ServiceStatus::StaleRegistration);
+        let detail = report.state.detail.expect("the drift names its repair");
+        assert!(detail.contains("install"), "{detail}");
+
+        // The retry record a refused unregister left: stale, pointing at
+        // the unfinished uninstall.
+        std::fs::write(retry_file(&svc_spec), "{}").unwrap();
+        let report = reconcile_with(&FakeRunner, &svc_spec).unwrap();
+        assert_eq!(report.status, ServiceStatus::StaleRegistration);
+        let detail = report.state.detail.expect("the drift names its repair");
+        assert!(detail.contains("uninstall"), "{detail}");
+    }
+
+    /// A runner whose artifact stands but whose manager forgot the unit:
+    /// reconciliation reads the disagreement as a stale registration,
+    /// never as a service merely stopped.
+    struct ForgottenRunner;
+    impl OsServiceRunner for ForgottenRunner {
+        fn name(&self) -> &'static str {
+            FakeRunner.name()
+        }
+        fn installed(&self, spec: &ServiceSpec) -> bool {
+            FakeRunner.installed(spec)
+        }
+        fn install_files(
+            &self,
+            spec: &ServiceSpec,
+            env: &[(String, String)],
+        ) -> Vec<crate::spec::ServiceFile> {
+            FakeRunner.install_files(spec, env)
+        }
+        fn install_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.install_cmds(spec)
+        }
+        fn uninstall_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.uninstall_cmds(spec)
+        }
+        fn uninstall_files(&self, spec: &ServiceSpec) -> Vec<PathBuf> {
+            FakeRunner.uninstall_files(spec)
+        }
+        fn start_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.start_cmds(spec)
+        }
+        fn stop_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.stop_cmds(spec)
+        }
+        fn restart_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
+            FakeRunner.restart_cmds(spec)
+        }
+        fn running(&self, spec: &ServiceSpec) -> bool {
+            FakeRunner.running(spec)
+        }
+        fn view(&self, _spec: &ServiceSpec) -> ManagerView {
+            // The manager answers — and says it never heard of the unit,
+            // while the artifact files stand right there.
+            ManagerView::Unknown
+        }
+    }
+
+    #[test]
+    fn a_forgotten_registration_is_stale_not_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc_spec = spec(dir.path());
+        install_with(&FakeRunner, &svc_spec, &[], &mut Recorder::new().run()).unwrap();
+
+        let report = reconcile_with(&ForgottenRunner, &svc_spec).unwrap();
+        assert_eq!(report.status, ServiceStatus::StaleRegistration);
+        assert!(report.state.installed, "the artifact really is on disk");
+        let detail = report.state.detail.expect("the drift names its repair");
+        assert!(detail.contains("does not acknowledge"), "{detail}");
+    }
+
+    #[test]
+    fn reconcile_splits_healthy_from_unhealthy_on_the_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc_spec = spec(dir.path());
+
+        // A listener that accepts: healthy.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _accept = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        svc_spec.healthcheck = Some(crate::healthcheck::Healthcheck::tcp(addr.to_string()));
+        install_with(
+            &RunningFakeRunner,
+            &svc_spec,
+            &[],
+            &mut Recorder::new().run(),
+        )
+        .unwrap();
+        let report = reconcile_with(&RunningFakeRunner, &svc_spec).unwrap();
+        assert_eq!(report.status, ServiceStatus::Healthy);
+
+        // Nothing behind the address now: unhealthy — up is the
+        // manager's answer, the probe's failure is the verdict.
+        let mut sick_spec = svc_spec.clone();
+        sick_spec.healthcheck = Some(crate::healthcheck::Healthcheck::tcp("127.0.0.1:1"));
+        let report = reconcile_with(&RunningFakeRunner, &sick_spec).unwrap();
+        assert_eq!(report.status, ServiceStatus::Unhealthy);
+    }
+
+    #[test]
+    fn classify_names_the_state_a_verb_landed_in() {
+        let state = |installed: bool, running: bool| ServiceState {
+            kind: "fake".into(),
+            unit: "x".into(),
+            installed,
+            running,
+            detail: None,
+            health: None,
+        };
+        assert_eq!(
+            ServiceStatus::classify(&state(false, false)),
+            ServiceStatus::NotInstalled
+        );
+        assert_eq!(
+            ServiceStatus::classify(&state(true, false)),
+            ServiceStatus::Stopped
+        );
+        assert_eq!(
+            ServiceStatus::classify(&state(true, true)),
+            ServiceStatus::Running
+        );
+        // The exit codes the CLI's contract table promises.
+        assert_eq!(ServiceStatus::Running.exit_code(), 0);
+        assert_eq!(ServiceStatus::Healthy.exit_code(), 0);
+        assert_eq!(ServiceStatus::Stopped.exit_code(), 6);
+        assert_eq!(ServiceStatus::NotInstalled.exit_code(), 5);
+        assert_eq!(ServiceStatus::Unhealthy.exit_code(), 7);
+        assert_eq!(ServiceStatus::StaleRegistration.exit_code(), 8);
+        assert_eq!(ServiceStatus::RepairFailed.exit_code(), 9);
+        assert_eq!(
+            ServiceStatus::StaleRegistration.as_str(),
+            "stale_registration"
+        );
     }
 }

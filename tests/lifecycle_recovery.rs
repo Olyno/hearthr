@@ -14,7 +14,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -149,7 +149,11 @@ impl Harness {
 
     fn install_ok(&self, token: &str) {
         let out = self.install_with(token, &[]);
-        assert!(out.status.success(), "install failed: {}", lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "install failed: {}",
+            lossy(&out.stderr)
+        );
     }
 }
 
@@ -231,11 +235,21 @@ fn v0_1_spec_json(data_dir: &Path) -> String {
 fn valid_spec_installs_in_one_process_and_reloads_cleanly_in_another() {
     let h = Harness::new();
     h.install_ok("alpha-123");
-    assert!(h.unit_path().is_file(), "the unit landed under the temp home");
+    assert!(
+        h.unit_path().is_file(),
+        "the unit landed under the temp home"
+    );
     assert!(read(&h.env_file()).contains("TOKEN=\"alpha-123\""));
 
-    let status = h.run(&["status", "--data-dir", &h.data().display().to_string()], &[]);
-    assert!(status.status.success(), "status failed: {}", lossy(&status.stderr));
+    let status = h.run(
+        &["status", "--data-dir", &h.data().display().to_string()],
+        &[],
+    );
+    assert!(
+        status.status.success(),
+        "status failed: {}",
+        lossy(&status.stderr)
+    );
     let status_text = lossy(&status.stdout);
     assert!(status_text.contains("installed: true"), "{status_text}");
     assert!(status_text.contains(UNIT_NAME), "{status_text}");
@@ -260,21 +274,37 @@ fn valid_spec_installs_in_one_process_and_reloads_cleanly_in_another() {
 fn load_refusals_name_missing_unreadable_and_corrupt_apart() {
     let h = Harness::new();
     let err = hearthr::load_spec(&h.root.path().join("never")).unwrap_err();
-    assert!(matches!(err, hearthr::SpecFileError::Missing { .. }), "{err}");
+    assert!(
+        matches!(err, hearthr::SpecFileError::Missing { .. }),
+        "{err}"
+    );
 
     fs::create_dir_all(h.data()).unwrap();
     fs::write(h.data().join(SPEC_FILE), "{ certainly not a spec").unwrap();
     let err = hearthr::load_spec(&h.data()).unwrap_err();
-    assert!(matches!(err, hearthr::SpecFileError::Corrupt { .. }), "{err}");
+    assert!(
+        matches!(err, hearthr::SpecFileError::Corrupt { .. }),
+        "{err}"
+    );
     let text = err.to_string();
     assert!(text.contains("corrupt"), "{text}");
-    assert!(text.contains("repair"), "the refusal names the repair: {text}");
+    assert!(
+        text.contains("repair"),
+        "the refusal names the repair: {text}"
+    );
 
     // The CLI refuses the corrupt home loudly, and its words survive to
     // the caller's terminal.
-    let out = h.run(&["status", "--data-dir", &h.data().display().to_string()], &[]);
+    let out = h.run(
+        &["status", "--data-dir", &h.data().display().to_string()],
+        &[],
+    );
     assert!(!out.status.success());
-    assert!(lossy(&out.stderr).contains("corrupt"), "{}", lossy(&out.stderr));
+    assert!(
+        lossy(&out.stderr).contains("corrupt"),
+        "{}",
+        lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -288,7 +318,11 @@ fn refused_installs_leave_zero_secrets_on_disk() {
     forged.push("EXTRA=x\nFORGED=1".into());
     let out = h.run(&forged.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
     assert!(!out.status.success());
-    assert!(lossy(&out.stderr).contains("control character"), "{}", lossy(&out.stderr));
+    assert!(
+        lossy(&out.stderr).contains("control character"),
+        "{}",
+        lossy(&out.stderr)
+    );
 
     // Same for a carriage return, and for a key that is no key.
     let out = h.install_with("beta\rsecret", &[]);
@@ -303,12 +337,12 @@ fn refused_installs_leave_zero_secrets_on_disk() {
 
     // And a manager that refuses the registration takes everything it
     // was handed back with it: no env file, no unit, no secret bytes.
-    let out = h.install_with(
-        "s3cr3t-fresh",
-        &[("HEARTHR_MGR_FAIL", "--user enable")],
-    );
+    let out = h.install_with("s3cr3t-fresh", &[("HEARTHR_MGR_FAIL", "--user enable")]);
     assert!(!out.status.success());
-    assert!(!h.env_file().exists(), "the refused install left the env file");
+    assert!(
+        !h.env_file().exists(),
+        "the refused install left the env file"
+    );
     assert!(!h.data().join(SPEC_FILE).exists());
     assert!(!h.unit_path().exists(), "the refused install left a unit");
     assert!(files_carrying(h.root.path(), "s3cr3t-fresh").is_empty());
@@ -328,7 +362,11 @@ fn unsafe_paths_are_refused_and_the_sentinel_outside_stays_untouched() {
     args.extend(["--systemd-unit".into(), "../escape".into()]);
     let out = h.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
     assert!(!out.status.success());
-    assert!(lossy(&out.stderr).contains("plain file name"), "{}", lossy(&out.stderr));
+    assert!(
+        lossy(&out.stderr).contains("plain file name"),
+        "{}",
+        lossy(&out.stderr)
+    );
     assert!(!h.home().join(".config/systemd/escape.service").exists());
 
     // An absolute unit name: joining it would replace the unit
@@ -338,7 +376,10 @@ fn unsafe_paths_are_refused_and_the_sentinel_outside_stays_untouched() {
     args.extend(["--systemd-unit".into(), absolute.display().to_string()]);
     let out = h.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
     assert!(!out.status.success());
-    assert!(!absolute.exists(), "the absolute id planted a file outside the unit dir");
+    assert!(
+        !absolute.exists(),
+        "the absolute id planted a file outside the unit dir"
+    );
 
     // A data dir that traverses upward.
     let mut args = h.install_args("alpha");
@@ -346,14 +387,22 @@ fn unsafe_paths_are_refused_and_the_sentinel_outside_stays_untouched() {
     args[5] = traversing.display().to_string(); // --data-dir value
     let out = h.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
     assert!(!out.status.success());
-    assert!(lossy(&out.stderr).contains(".. component"), "{}", lossy(&out.stderr));
+    assert!(
+        lossy(&out.stderr).contains(".. component"),
+        "{}",
+        lossy(&out.stderr)
+    );
 
     // An argument with an embedded newline cannot forge a unit line.
     let mut args = h.install_args("alpha");
     args.extend(["--arg".into(), "--evil\nExecStart=/bin/sh".into()]);
     let out = h.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
     assert!(!out.status.success());
-    assert!(lossy(&out.stderr).contains("control character"), "{}", lossy(&out.stderr));
+    assert!(
+        lossy(&out.stderr).contains("control character"),
+        "{}",
+        lossy(&out.stderr)
+    );
 
     // The launch environment must not be smuggled out through a
     // symlink: the target file is refused outright.
@@ -361,7 +410,11 @@ fn unsafe_paths_are_refused_and_the_sentinel_outside_stays_untouched() {
     symlink(&sentinel, h.env_file()).unwrap();
     let out = h.install_with("through-the-link", &[]);
     assert!(!out.status.success());
-    assert!(lossy(&out.stderr).contains("symlink"), "{}", lossy(&out.stderr));
+    assert!(
+        lossy(&out.stderr).contains("symlink"),
+        "{}",
+        lossy(&out.stderr)
+    );
 
     // Nothing reached the sentinel outside the service root — not its
     // bytes, not its mode, not its name.
@@ -385,12 +438,24 @@ fn refused_reinstall_restores_the_previous_install_and_the_service_stays_usable(
     assert!(err.contains("retry"), "the refusal names the repair: {err}");
 
     let env_text = read(&h.env_file());
-    assert!(env_text.contains("TOKEN=\"alpha\""), "previous env lost: {env_text}");
-    assert!(!env_text.contains("beta"), "refused env survived: {env_text}");
-    assert!(mode(&h.env_file()) == 0o600, "secrecy survives the rollback");
+    assert!(
+        env_text.contains("TOKEN=\"alpha\""),
+        "previous env lost: {env_text}"
+    );
+    assert!(
+        !env_text.contains("beta"),
+        "refused env survived: {env_text}"
+    );
+    assert!(
+        mode(&h.env_file()) == 0o600,
+        "secrecy survives the rollback"
+    );
 
     // A later process finds the service exactly as installed.
-    let status = h.run(&["status", "--data-dir", &h.data().display().to_string()], &[]);
+    let status = h.run(
+        &["status", "--data-dir", &h.data().display().to_string()],
+        &[],
+    );
     assert!(status.status.success(), "the service went unusable");
     assert!(lossy(&status.stdout).contains("installed: true"));
 
@@ -407,18 +472,24 @@ fn an_interrupted_replacement_leaves_the_service_drivable_and_the_next_process_f
     // A process killed mid-registration: the shim kills its own parent
     // (the CLI) the moment the enable command arrives, after the
     // replacement files have landed but before the install can answer.
-    let out = h.install_with(
-        "beta",
-        &[("HEARTHR_MGR_KILL_ON", "--user enable")],
-    );
+    let out = h.install_with("beta", &[("HEARTHR_MGR_KILL_ON", "--user enable")]);
     assert!(!out.status.success());
-    assert!(out.status.code().is_none(), "killed by a signal, not a clean refusal: {out:?}");
+    assert!(
+        out.status.code().is_none(),
+        "killed by a signal, not a clean refusal: {out:?}"
+    );
 
     // No claim of success was made, and the next processes are not
     // poisoned: the leaked lock (its holder is dead) is taken over, the
     // service answers, and a fresh install finishes the job cleanly.
-    let status = h.run(&["status", "--data-dir", &h.data().display().to_string()], &[]);
-    assert!(status.status.success(), "the crash poisoned the service home");
+    let status = h.run(
+        &["status", "--data-dir", &h.data().display().to_string()],
+        &[],
+    );
+    assert!(
+        status.status.success(),
+        "the crash poisoned the service home"
+    );
     assert!(lossy(&status.stdout).contains("installed: true"));
 
     h.install_ok("gamma");
@@ -430,8 +501,14 @@ fn an_interrupted_replacement_leaves_the_service_drivable_and_the_next_process_f
         .filter(|call| call.contains("enable --now"))
         .count();
     assert!(enables >= 2, "the recovery registration ran: {enables}");
-    assert!(stale_staged_files(&h.data()).is_empty(), "leftover staged files");
-    assert!(!h.data().join(LOCK_FILE).exists(), "the lock was left behind");
+    assert!(
+        stale_staged_files(&h.data()).is_empty(),
+        "leftover staged files"
+    );
+    assert!(
+        !h.data().join(LOCK_FILE).exists(),
+        "the lock was left behind"
+    );
 }
 
 #[test]
@@ -467,8 +544,14 @@ fn concurrent_uninstall_and_sync_cannot_resurrect_removed_files() {
 
     let uninstall_status = wait_within(&mut uninstaller, 30);
     let sync_status = wait_within(&mut syncer, 30);
-    assert!(uninstall_status.success(), "the uninstaller failed: {uninstall_status}");
-    assert!(sync_status.success(), "the sync failed instead of no-opping: {sync_status}");
+    assert!(
+        uninstall_status.success(),
+        "the uninstaller failed: {uninstall_status}"
+    );
+    assert!(
+        sync_status.success(),
+        "the sync failed instead of no-opping: {sync_status}"
+    );
 
     // The whole point: whatever order the two passes took, the sync
     // that arrived after the uninstall recreated nothing.
@@ -526,8 +609,17 @@ fn parallel_installs_serialize_into_one_whole_install() {
     let beta = env_text.contains("TOKEN=\"beta\"");
     assert!(alpha ^ beta, "the env file mixes both installs: {env_text}");
     assert!(h.unit_path().is_file());
-    assert_eq!(files_carrying(&h.data(), "alpha\""), if alpha { vec![h.env_file()] } else { vec![] });
-    assert_eq!(h.mgr_calls().iter().filter(|c| c.contains("enable --now")).count(), 2);
+    assert_eq!(
+        files_carrying(&h.data(), "alpha\""),
+        if alpha { vec![h.env_file()] } else { vec![] }
+    );
+    assert_eq!(
+        h.mgr_calls()
+            .iter()
+            .filter(|c| c.contains("enable --now"))
+            .count(),
+        2
+    );
     assert!(stale_staged_files(&h.data()).is_empty());
     assert!(!h.data().join(LOCK_FILE).exists());
 }
@@ -537,7 +629,11 @@ fn the_service_home_is_owner_private_after_a_real_install() {
     let h = Harness::new();
     h.install_ok("alpha");
     assert_eq!(mode(&h.data()), 0o700, "the service root is owner-only");
-    assert_eq!(mode(&h.env_file()), 0o600, "the launch environment is owner-only");
+    assert_eq!(
+        mode(&h.env_file()),
+        0o600,
+        "the launch environment is owner-only"
+    );
     assert_eq!(mode(&h.data().join(SPEC_FILE)), 0o600);
 }
 
@@ -553,16 +649,28 @@ fn a_refused_unregister_erases_credentials_and_keeps_a_drivable_retry() {
     );
     assert!(!out.status.success());
     let err = lossy(&out.stderr);
-    assert!(err.contains("disable"), "the manager's refusal is heard: {err}");
-    assert!(err.contains("retry the uninstall"), "the refusal names the repair: {err}");
+    assert!(
+        err.contains("disable"),
+        "the manager's refusal is heard: {err}"
+    );
+    assert!(
+        err.contains("retry the uninstall"),
+        "the refusal names the repair: {err}"
+    );
 
     // Credentials are gone; the non-secret record is what remains.
     assert!(!h.env_file().exists(), "the secret outlived the uninstall");
     assert!(files_carrying(h.root.path(), "s3cr3t-value").is_empty());
     let record = h.data().join(RETRY_FILE);
     let record_text = read(&record);
-    assert!(record_text.contains(UNIT_NAME), "no retry record: {record_text:?}");
-    assert!(!record_text.contains("s3cr3t-value"), "the record carries a secret");
+    assert!(
+        record_text.contains(UNIT_NAME),
+        "no retry record: {record_text:?}"
+    );
+    assert!(
+        !record_text.contains("s3cr3t-value"),
+        "the record carries a secret"
+    );
     assert_eq!(mode(&record), 0o600);
     // The launch environment file is gone all the same.
     assert!(!h.env_file().exists());
@@ -570,8 +678,15 @@ fn a_refused_unregister_erases_credentials_and_keeps_a_drivable_retry() {
     // The retry needs only the data dir — a fresh process rehydrates
     // from the record, and finishing the uninstall takes the record
     // with it.
-    let out = h.run(&["uninstall", "--data-dir", &h.data().display().to_string()], &[]);
-    assert!(out.status.success(), "the retry failed: {}", lossy(&out.stderr));
+    let out = h.run(
+        &["uninstall", "--data-dir", &h.data().display().to_string()],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "the retry failed: {}",
+        lossy(&out.stderr)
+    );
     assert!(!record.exists(), "a clean uninstall kept the retry record");
     assert!(!h.data().join(LOCK_FILE).exists());
 }

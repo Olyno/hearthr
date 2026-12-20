@@ -397,18 +397,22 @@ fn drain_pipe_detached(pipe: Option<impl Read + Send + 'static>) {
     // If the thread cannot start, its pipe handle drops with the closure
     // and the writer learns EPIPE at the next write — the drain is
     // diagnostic plumbing, never a dependency.
-    drop(std::thread::Builder::new().name("hearthr-healthcheck-pipe".into()).spawn(move || {
-        let mut buf = [0u8; 4096];
-        let mut seen = 0usize;
-        while seen < MAX_COMMAND_OUTPUT_BYTES {
-            match reader.read(&mut buf) {
-                Ok(0) => return,
-                Ok(read) => seen += read,
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return,
-            }
-        }
-    }));
+    drop(
+        std::thread::Builder::new()
+            .name("hearthr-healthcheck-pipe".into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut seen = 0usize;
+                while seen < MAX_COMMAND_OUTPUT_BYTES {
+                    match reader.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(read) => seen += read,
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => return,
+                    }
+                }
+            }),
+    );
 }
 
 /// A live (or already-answered) name-resolution helper. One slot per
@@ -538,7 +542,9 @@ fn normalize_http_authority(authority: &str) -> Result<(String, String), String>
                 return Ok((authority.to_string(), authority.to_string()));
             }
         }
-        return Err(format!("unsupported_url: invalid IPv6 host authority: {authority}"));
+        return Err(format!(
+            "unsupported_url: invalid IPv6 host authority: {authority}"
+        ));
     }
 
     if authority.contains(':') {
@@ -553,9 +559,13 @@ fn normalize_http_authority(authority: &str) -> Result<(String, String), String>
 /// server-supplied bytes.
 fn read_http_status_line(stream: &mut TcpStream) -> Result<String, String> {
     let mut buf = [0u8; MAX_HTTP_RESPONSE_BYTES];
-    let bytes_read = stream
-        .read(&mut buf)
-        .map_err(|err| if is_timeout(&err) { "timeout".to_string() } else { "malformed_http: the response could not be read".to_string() })?;
+    let bytes_read = stream.read(&mut buf).map_err(|err| {
+        if is_timeout(&err) {
+            "timeout".to_string()
+        } else {
+            "malformed_http: the response could not be read".to_string()
+        }
+    })?;
     if bytes_read == 0 {
         return Err("malformed_http: empty response".into());
     }

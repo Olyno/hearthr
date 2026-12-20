@@ -371,7 +371,10 @@ fn missing_file_reads_empty_and_a_refusing_log_recovers() {
     fs::set_permissions(&logs, fs::Permissions::from_mode(0o755)).unwrap();
     writeln!(writer, "after").expect("the writer recovers");
     writer.flush().unwrap();
-    assert_eq!(tail_of(&active, policy.max_files, 10), vec!["before", "after"]);
+    assert_eq!(
+        tail_of(&active, policy.max_files, 10),
+        vec!["before", "after"]
+    );
 
     // Losing the file outright also recovers: the next write re-creates it.
     fs::remove_file(&active).unwrap();
@@ -416,25 +419,14 @@ fn unrelated_files_in_the_log_dir_are_never_touched() {
         ("sibling", &sibling, &before_sibling),
         ("out-of-range decoy", &decoy, &before_decoy),
     ] {
-        let after = fs::metadata(path).unwrap_or_else(|err| {
-            panic!("{label} {} vanished: {err}", path.display())
-        });
+        let after = fs::metadata(path)
+            .unwrap_or_else(|err| panic!("{label} {} vanished: {err}", path.display()));
         assert_eq!(after.ino(), before.ino(), "{label} was replaced");
         assert_eq!(after.len(), before.len(), "{label} was truncated");
-        assert_eq!(
-            after.mtime(),
-            before.mtime(),
-            "{label} was rewritten"
-        );
+        assert_eq!(after.mtime(), before.mtime(), "{label} was rewritten");
     }
-    assert_eq!(
-        fs::read_to_string(&sibling).unwrap(),
-        "untouched sibling\n"
-    );
-    assert_eq!(
-        fs::read_to_string(&decoy).unwrap(),
-        "untouched decoy\n"
-    );
+    assert_eq!(fs::read_to_string(&sibling).unwrap(), "untouched sibling\n");
+    assert_eq!(fs::read_to_string(&decoy).unwrap(), "untouched decoy\n");
 
     // Nothing ever grew a `.N` tail: only the log's own generations exist,
     // within the retention cap.
