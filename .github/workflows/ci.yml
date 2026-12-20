@@ -30,5 +30,67 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The native journey drives the machine's real manager; on the
+      # ubuntu runner that means waking the user's systemd instance.
+      - name: Enable the systemd user manager
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
       - run: cargo test --all-targets
       - run: cargo test --doc
+
+  # The journey suite is the release proof: package, install, drive the
+  # real manager end to end, and leave zero residue. One job per OS, and
+  # its evidence line (compiler, OS, declared minimum Rust, the exact
+  # registrations it owned) ships as an artifact.
+  native-journey:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Enable the systemd user manager
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - name: Native journey
+        run: cargo test --test native_journey -- --test-threads=1 --nocapture
+        env:
+          HEARTHR_JOURNEY_EVIDENCE_DIR: journey-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-journey-${{ matrix.os }}
+          path: journey-evidence
+
+  # The declared floor, honored: everything must compile on 1.78.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.78.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-targets --no-run
+
+  # The artifact that ships: package, verify by building the tarball's
+  # own tree, and keep it for inspection.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package --list
+      - run: cargo package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crate-package
+          path: target/package/*.crate

@@ -91,7 +91,7 @@ the service the first one installed without carrying the spec around.
 | `windows_args` | extra argv appended **only** in the task wrapper — Windows-only flags (a tray flag). Never reach the unix units. |
 | `windows_env_drop` | env **names** excluded from the Windows wrapper only (they still land in the env file and the other adapters). cmd's `set "K=V"` grammar cannot promise some values verbatim; since 0.1 an unsafe value fails the install at preflight instead, so this list is the opt-out for names you know are unsafe or unneeded on Windows. |
 | `env_file` | the 0600 `launch.env` holding the launch environment as `KEY="value"` lines. On systemd the unit references it via `EnvironmentFile=` and re-reads it at every start (that's why the unit itself stays secret-free and world-readable); on every platform it is written, because it is the caller's re-render source of truth for `sync_launch_env` and repair. Uninstall removes it. |
-| `data_dir` | the per-service home the install owns: the spec file (`hearthr-service.json`, what `Service::load` rehydrates), the Windows artifacts (wrapper `.cmd`, task `.xml` — the scheduler keeps no readable copy), and the stderr log the launchd/Windows artifacts point into. Uninstall removes everything it wrote there. |
+| `data_dir` | the per-service home the install owns: the spec file (`hearthr-service.json`, what `Service::load` rehydrates), the Windows artifacts (wrapper `.cmd`, task `.xml` — the scheduler keeps no readable copy), and the stderr log the launchd/Windows artifacts point into. Uninstall removes the record, the artifacts, and the launch environment it wrote; the log files themselves — the app's own output, bounded by the rotation policy — outlive the uninstall unless you remove them. |
 | `healthcheck` | optional readiness/liveness probe (HTTP URL, TCP address, or command + argv, with interval/timeout/retries). It does not decide whether the service runs — it splits the manager's *up* answer into `healthy` and `unhealthy` for whoever asks `status`. |
 | `log_rotation` | optional bounded rotation for the service log: max bytes per file, max retained files, optional dedicated log dir. Every adapter steers the service's stderr into that log, and `logs` reads it from there. |
 | `env_provider_cmd` | optional leased-environment provider: a command + argv run at launch time whose stdout is the `KEY=VALUE` lease for this start. Its values never enter a unit file, plist, task XML, or the persisted record. |
@@ -238,8 +238,26 @@ suites: the recoverable lifecycle against a manager shim, the full CLI
 contract against a **stateful** fake manager (every verb, every status
 word, every exit code, one JSON object per answer, and the duplicate-
 launch law proven from the manager's own call log), provider-launch
-leases, readiness, and live logs. CI gates `fmt --check`,
-`clippy -D warnings`, and `test` on ubuntu + macOS + windows.
+leases, readiness, and live logs.
+
+The one suite that spares no pretense is `native_journey`: it packages
+the crate, `cargo install`s the binary from the unpacked package, and
+drives that installed CLI and a clean downstream crate against the
+machine's **real** service manager — legacy record upgraded by a live
+update, readiness and leased credentials through a provider, rotation
+while live, crash respawn, provider-failure recovery, a stopped service
+that stays stopped across a sync, uninstall, and a residue scan that
+must find nothing left under the run's own names. A machine without a
+live manager fails the suite; it never skips it. Run it with
+`cargo test --test native_journey -- --test-threads=1`.
+
+CI gates `fmt --check` and `clippy -D warnings`; `test` on ubuntu +
+macOS + windows (the journey included — ubuntu runners wake the user's
+systemd instance for it); a per-OS `native-journey` job whose evidence
+line (compiler, OS, declared minimum Rust, the registrations the run
+owned) uploads as an artifact; an `msrv` job compiling every target on
+the declared floor (1.78); and a `package` job building the shipped
+tarball's own tree.
 
 ## Provenance
 
