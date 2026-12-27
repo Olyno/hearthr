@@ -5,6 +5,9 @@
 //! timing ceilings and the worker-thread census need the process to
 //! themselves.
 
+mod common;
+use common as tempfile;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};

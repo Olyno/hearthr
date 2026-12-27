@@ -13,6 +13,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+use common as tempfile;
+
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};

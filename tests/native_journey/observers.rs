@@ -126,7 +126,8 @@ pub fn native_pid(unit: &Registration) -> Option<u32> {
         Target::Taskschd => {
             // The task's own pid is the cmd wrapper; the journey's
             // child is the app it launched. CIM sees it by path.
-            let filter = format!("ExecutablePath='{}'", unit.app_path.replace('\'', "\\'"));
+            let escaped_path = unit.app_path.replace('\\', "\\\\").replace('\'', "\\'");
+            let filter = format!("ExecutablePath='{escaped_path}'");
             let script = format!("(Get-CimInstance Win32_Process -Filter \"{filter}\").ProcessId");
             let out = run("powershell", ["-NoProfile", "-Command", &script].as_slice());
             let text = String::from_utf8_lossy(&out.stdout);
@@ -298,6 +299,7 @@ pub fn restore_linger(previous: &str) {
     if target() != Target::SystemdUser {
         return;
     }
+
     if let Ok(user) = std::env::var("USER") {
         let verb = if previous == "yes" {
             "enable-linger"

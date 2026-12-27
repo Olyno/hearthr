@@ -73,6 +73,7 @@ impl Drop for Guard {
                 observers::restore_linger(before);
             }
         }
+
         if self.completed {
             let _ = fs::remove_dir_all(&self.root);
         } else {
@@ -288,7 +289,11 @@ fn native_journey_drives_the_real_manager_end_to_end() {
     assert!(answer.ok(), "restart refused: {}", answer.stderr);
     support::until(
         observers::manager_respawn_grace(),
-        || support::boot_count(&state) >= 2,
+        || {
+            support::boot_count(&state) >= 2
+                && support::reported_boot(&state)
+                    .is_some_and(|(pid, boot)| boot >= 2 && pid != pid_a)
+        },
         || "the manager to start boot 2 through the launcher".to_string(),
     );
     let pid_b = support::reported_pid(&state).expect("boot 2 pid note");
@@ -394,7 +399,11 @@ fn native_journey_drives_the_real_manager_end_to_end() {
     fs::write(state.join("crash"), b"").expect("arm the crash flag");
     support::until(
         observers::manager_respawn_grace(),
-        || support::boot_count(&state) > boot_before_crash,
+        || {
+            support::boot_count(&state) > boot_before_crash
+                && support::reported_boot(&state)
+                    .is_some_and(|(pid, boot)| boot > boot_before_crash && pid != pid_b)
+        },
         || "the manager to respawn the crashed service".to_string(),
     );
     assert!(
@@ -486,16 +495,25 @@ fn native_journey_drives_the_real_manager_end_to_end() {
         "the recovered boot re-fetched its credential (no replayed value)"
     );
     assert!(observers::manager_says_running(&unit));
+    support::until(
+        SHORT,
+        || support::reported_boot(&state).is_some_and(|(_, boot)| boot > boot_before_failure),
+        || "the recovered boot to publish its pid".to_string(),
+    );
 
     // --- Phase F: the restart verb ---------------------------------------
-    let before_restart = support::reported_pid(&state).expect("pre-restart pid");
+    let (before_restart, boot_before_restart) =
+        support::reported_boot(&state).expect("pre-restart pid");
     let tracked_before = observers::native_pid(&unit);
     let answer = cli(&packaged, &["restart", "--data-dir", data_str(&data)]);
     assert!(answer.ok(), "restart refused: {}", answer.stderr);
     assert_eq!(answer.state_bool("running"), Some(true));
     support::until(
         SHORT * 2,
-        || support::reported_pid(&state).is_some_and(|pid| pid != before_restart),
+        || {
+            support::reported_boot(&state)
+                .is_some_and(|(pid, boot)| boot > boot_before_restart && pid != before_restart)
+        },
         || "the restarted boot to report its new pid".to_string(),
     );
     let pid_f = support::reported_pid(&state).expect("post-restart pid note");
@@ -567,6 +585,7 @@ fn native_journey_drives_the_real_manager_end_to_end() {
     for path in artifact_paths() {
         assert!(!path.exists(), "uninstall left {} standing", path.display());
     }
+
     for name in ["hearthr-service.json", "launch.env"] {
         assert!(
             !data.join(name).exists(),
@@ -643,10 +662,20 @@ fn assert_launcher_pair(unit: &Registration, app_pid: u32) {
         "the process the manager tracks is alive"
     );
     assert!(observers::pid_alive(app_pid), "the observed app is alive");
-    assert_ne!(
-        tracked, app_pid,
-        "under log redirection the launcher is the tracked process and the app its child"
-    );
+    match observers::target() {
+        observers::Target::SystemdUser | observers::Target::Launchd => {
+            assert_ne!(
+                tracked, app_pid,
+                "under log redirection the launcher is the tracked process and the app its child"
+            );
+        }
+        observers::Target::Taskschd => {
+            assert_eq!(
+                tracked, app_pid,
+                "on Task Scheduler CIM observes the launched app process directly"
+            );
+        }
+    }
 }
 
 fn run_downstream(driver: &Path, root: &Path, label: &str, app: &Path) {
@@ -747,6 +776,7 @@ fn observe_status_trace(
             "healthy" => break,
             _ => {}
         }
+
         if recovered && trace.saw_down {
             break;
         }
@@ -762,6 +792,7 @@ fn wait_for_status(packaged: &Packaged, data: &Path, words: &[&str], max: Durati
         if words.contains(&last.status()) {
             return last;
         }
+
         if Instant::now() >= deadline {
             return last;
         }

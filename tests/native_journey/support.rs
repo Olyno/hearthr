@@ -187,6 +187,7 @@ pub fn wait_result(max: Duration, cond: impl Fn() -> bool) -> bool {
         if cond() {
             return true;
         }
+
         if Instant::now() >= deadline {
             return false;
         }
@@ -290,6 +291,7 @@ pub fn until(max: Duration, mut done: impl FnMut() -> bool, describe: impl Fn() 
         if done() {
             return;
         }
+
         if Instant::now() >= deadline {
             panic!("timed out after {max:?} waiting for {}", describe());
         }
@@ -303,11 +305,17 @@ pub fn boot_count(state_dir: &Path) -> usize {
 }
 
 /// The app's self-reported `(pid, boot)` from `pid.txt`.
+pub fn reported_boot(state_dir: &Path) -> Option<(u32, usize)> {
+    let text = read_opt(&state_dir.join("pid.txt"));
+    let mut words = text.split_whitespace();
+    let pid = words.next()?.parse().ok()?;
+    let boot = words.next()?.parse().ok()?;
+    Some((pid, boot))
+}
+
+/// The app's self-reported pid from `pid.txt`.
 pub fn reported_pid(state_dir: &Path) -> Option<u32> {
-    read_opt(&state_dir.join("pid.txt"))
-        .split_whitespace()
-        .next()
-        .and_then(|word| word.parse().ok())
+    reported_boot(state_dir).map(|(pid, _)| pid)
 }
 
 /// A port reserved the honest way: bound it, read it, release it. The

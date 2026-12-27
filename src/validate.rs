@@ -108,6 +108,7 @@ pub(crate) fn validate_env(env: &[(String, String)]) -> Result<(), String> {
                 "env key is not a valid name for every backend: {key:?}"
             ));
         }
+
         if has_control_chars(value) {
             return Err(format!(
                 "env value for {key} carries a CR/LF or control character \
@@ -126,9 +127,11 @@ fn validate_ids(spec: &ServiceSpec) -> Result<(), String> {
     if systemd.is_empty() {
         return Err("systemd unit name is empty".into());
     }
+
     if !systemd.ends_with(".service") {
         return Err(format!("systemd unit name must end in .service: {systemd}"));
     }
+
     if systemd.contains('/') || systemd.contains('\\') || systemd == ".." || systemd == "." {
         return Err(format!(
             "systemd unit name must be one plain file name inside the unit directory: {systemd}"
@@ -172,6 +175,7 @@ fn validate_exec_words(spec: &ServiceSpec) -> Result<(), String> {
     if let Some(launcher) = &spec.launcher {
         reject_control_path("launcher path", launcher)?;
     }
+
     for word in spec
         .args
         .iter()
@@ -180,6 +184,7 @@ fn validate_exec_words(spec: &ServiceSpec) -> Result<(), String> {
     {
         reject_control("exec word", word)?;
     }
+
     for key in &spec.windows_env_drop {
         reject_control("dropped env key", key)?;
     }
@@ -302,6 +307,7 @@ fn deepest_existing(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::spec::UnitId;
+    use crate::tempfile;
     use std::path::PathBuf;
 
     fn base_spec(dir: &Path) -> ServiceSpec {

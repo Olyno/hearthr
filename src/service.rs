@@ -526,6 +526,7 @@ pub(crate) fn split_words(name: &str) -> Vec<String> {
             words.push(std::mem::take(&mut current));
         }
     }
+
     if !current.is_empty() {
         words.push(current);
     }
@@ -580,6 +581,7 @@ fn default_data_dir(slug: &str) -> PathBuf {
                 return PathBuf::from(xdg).join(slug);
             }
         }
+
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home).join(".local/share").join(slug);
         }
@@ -590,6 +592,7 @@ fn default_data_dir(slug: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempfile;
 
     /// A rooted path every platform grammar calls absolute: on Windows
     /// a leading `/` is drive-relative, so the fixture names a drive.

@@ -99,8 +99,7 @@ pub(crate) fn write_secret_file(path: &Path, contents: &str) -> Result<(), Strin
 /// interrupted write must not truncate the working file either.
 #[cfg(not(unix))]
 pub(crate) fn write_secret_file(path: &Path, contents: &str) -> Result<(), String> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    ensure_private_dir(path.parent().unwrap_or(Path::new(".")))?;
     ensure_replaceable(path)?;
     stage_and_rename(path, contents.as_bytes(), false)
 }

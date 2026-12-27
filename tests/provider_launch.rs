@@ -16,6 +16,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+use common as tempfile;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -272,6 +275,7 @@ fn unquote_exec(line: &str) -> Vec<String> {
             other => current.push(other),
         }
     }
+
     if !current.is_empty() {
         words.push(current);
     }

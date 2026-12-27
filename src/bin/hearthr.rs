@@ -240,33 +240,43 @@ fn execute_install(args: InstallArgs) -> Result<u8, Failure> {
     if !args.args.is_empty() {
         builder = builder.args(args.args);
     }
+
     if !args.unix_args.is_empty() {
         builder = builder.unix_args(args.unix_args);
     }
+
     if !args.windows_args.is_empty() {
         builder = builder.windows_args(args.windows_args);
     }
+
     if !args.windows_env_drop.is_empty() {
         builder = builder.windows_env_drop(args.windows_env_drop);
     }
+
     if let Some(display) = args.display {
         builder = builder.display(display);
     }
+
     if let Some(unit) = args.systemd_unit {
         builder = builder.systemd_unit(unit);
     }
+
     if let Some(label) = args.job_label {
         builder = builder.job_label(label);
     }
+
     if let Some(task) = args.task_name {
         builder = builder.task_name(task);
     }
+
     if let Some(domain) = args.reverse_domain {
         builder = builder.reverse_domain(domain);
     }
+
     if let Some(dir) = args.data_dir {
         builder = builder.data_dir(dir);
     }
+
     if let Some(env_file) = args.env_file {
         builder = builder.env_file(env_file);
     }
@@ -301,6 +311,7 @@ fn execute_install(args: InstallArgs) -> Result<u8, Failure> {
         }
         builder = builder.env_provider_cmd(provider);
     }
+
     if let Some(launcher) = args.launcher {
         builder = builder.launcher(launcher);
     }
@@ -342,9 +353,11 @@ fn build_healthcheck(
     if let Some(secs) = interval {
         healthcheck = healthcheck.interval_secs(secs);
     }
+
     if let Some(secs) = timeout {
         healthcheck = healthcheck.timeout_secs(secs);
     }
+
     if let Some(count) = retries {
         healthcheck = healthcheck.retries(count);
     }
@@ -582,6 +595,7 @@ fn resolve_target_dir(name: Option<&str>, data_dir: Option<PathBuf>) -> Result<P
     if let Some(dir) = data_dir {
         return Ok(dir);
     }
+
     if let Some(service_name) = name {
         return Ok(Service::default_data_dir(service_name));
     }
@@ -641,6 +655,7 @@ fn print_state_line(state: &ServiceState, status: ServiceStatus) {
             health.healthy, health.attempts, health.latency_ms, detail
         );
     }
+
     if let Some(detail) = &state.detail {
         println!("detail: {detail}");
     }
@@ -1030,6 +1045,10 @@ fn usage_text() -> String {
 fn print_usage() {
     println!("{}", usage_text());
 }
+
+#[cfg(test)]
+#[path = "../../tests/common/mod.rs"]
+mod tempfile;
 
 #[cfg(test)]
 mod tests {

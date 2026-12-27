@@ -14,6 +14,9 @@
 
 #![cfg(unix)]
 
+mod common;
+use common as tempfile;
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

@@ -74,7 +74,12 @@ fn main() {
     // Singleton by construction: the fixed port admits one live app.
     let listener = bind_port(port);
     let _ = fs::write(state.join("port.txt"), port.to_string());
-    let _ = fs::write(state.join("pid.txt"), format!("{} {boot}\n", std::process::id()));
+    let pid_path = state.join("pid.txt");
+    let pid_tmp = state.join("pid.txt.tmp");
+    let pid_note = format!("{} {boot}\n", std::process::id());
+    if fs::write(&pid_tmp, &pid_note).is_err() || fs::rename(&pid_tmp, &pid_path).is_err() {
+        let _ = fs::write(&pid_path, &pid_note);
+    }
 
     let crash = state.join("crash");
     let started = Instant::now();
@@ -263,10 +268,11 @@ pub fn write_downstream_project(dir: &Path, packaged_crate_dir: &Path) {
     fs::create_dir_all(dir.join(".cargo")).expect("downstream .cargo");
     fs::write(dir.join("Cargo.toml"), DOWNSTREAM_MANIFEST).expect("downstream manifest");
     fs::write(dir.join("src").join("main.rs"), DOWNSTREAM_SOURCE).expect("downstream src");
-    let patch = format!(
-        "[patch.crates-io]\nhearthr = {{ path = \"{}\" }}\n",
-        packaged_crate_dir.display()
-    );
+    let escaped_dir = packaged_crate_dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let patch = format!("[patch.crates-io]\nhearthr = {{ path = \"{escaped_dir}\" }}\n");
     fs::write(dir.join(".cargo").join("config.toml"), patch).expect("downstream patch");
 }
 

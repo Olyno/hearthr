@@ -143,6 +143,7 @@ pub fn runner_available() -> bool {
 mod tests {
     use super::*;
     use crate::spec::UnitId;
+    use crate::tempfile;
     use std::path::PathBuf;
 
     fn probe_spec() -> ServiceSpec {

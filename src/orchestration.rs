@@ -178,6 +178,7 @@ impl ServiceStatus {
         if !state.installed {
             return ServiceStatus::NotInstalled;
         }
+
         if !state.running {
             return ServiceStatus::Stopped;
         }
@@ -238,6 +239,7 @@ pub(crate) fn reconcile_with(
             ),
         ));
     }
+
     if !runner.installed(spec) {
         return Ok(stale_report(
             runner,
@@ -260,6 +262,7 @@ pub(crate) fn reconcile_with(
             unit_name(runner, spec)
         )));
     }
+
     if view == ManagerView::Unknown {
         return Ok(stale_report(
             runner,
@@ -629,6 +632,7 @@ pub fn launch_service(spec: &ServiceSpec) -> Result<i32, String> {
         }
         command.env(key, value);
     }
+
     if spec.log_rotation.is_some() {
         return crate::log_pump::spawn_and_log(spec, command);
     }
@@ -725,6 +729,7 @@ pub fn resolve_launcher() -> Option<PathBuf> {
             return Some(PathBuf::from(pinned));
         }
     }
+
     if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
         return None;
     }
@@ -771,6 +776,7 @@ fn require_launcher(spec: &ServiceSpec) -> Result<(), String> {
             "the service launcher must be an absolute path the OS manager can resolve: {launcher:?}"
         ));
     }
+
     if !launcher.is_file() {
         return Err(format!(
             "the service launcher does not exist yet: {} — put the launcher there \
@@ -798,9 +804,11 @@ pub(crate) fn install_with(
             spec,
         ));
     }
+
     if let Err(err) = rotate_logs(spec) {
         return Err(prior.rollback(&format!("{err}; the install stopped at log rotation"), spec));
     }
+
     if let Err(err) = run_all(&runner.install_cmds(spec), run) {
         return Err(prior.rollback(
             &format!("{err}; the manager refused the registration"),
@@ -906,6 +914,7 @@ pub(crate) fn uninstall_with(
             file_err.get_or_insert(e);
         }
     }
+
     for path in [spec.env_file.clone(), spec_file(spec)] {
         if let Err(e) = remove_quiet(&path) {
             file_err.get_or_insert(e);
@@ -1004,6 +1013,7 @@ pub(crate) fn sync_with(
     if let Err(err) = write_install_files(spec, env, &files) {
         return Err(prior.rollback(&format!("{err}; the sync could not write its files"), spec));
     }
+
     if restart {
         if let Err(err) = rotate_logs(spec).and_then(|_| {
             run_all(&runner.restart_cmds(spec), run)?;
@@ -1143,6 +1153,7 @@ pub fn read_spec(data_dir: &Path) -> Option<ServiceSpec> {
 mod tests {
     use super::*;
     use crate::spec::UnitId;
+    use crate::tempfile;
     use parking_lot::Mutex;
     use std::path::PathBuf;
 
@@ -1180,12 +1191,14 @@ mod tests {
                 fail_for: None,
             }
         }
+
         fn failing(verb: &str) -> Self {
             Self {
                 cmds: Mutex::new(Vec::new()),
                 fail_for: Some(verb.into()),
             }
         }
+
         fn run<'a>(&'a self) -> impl FnMut(&Command) -> Result<String, String> + 'a {
             move |cmd| {
                 self.cmds.lock().push(cmd.display());
@@ -1197,6 +1210,7 @@ mod tests {
                 }
             }
         }
+
         fn seen(&self) -> Vec<String> {
             self.cmds.lock().clone()
         }
@@ -1207,9 +1221,11 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
+
         fn installed(&self, spec: &ServiceSpec) -> bool {
             spec.data_dir.join("fake.unit").is_file()
         }
+
         fn install_files(
             &self,
             spec: &ServiceSpec,
@@ -1221,24 +1237,31 @@ mod tests {
                 secret: false,
             }]
         }
+
         fn install_cmds(&self, _spec: &ServiceSpec) -> Vec<Command> {
             vec![Command::new("fakectl", vec!["enable".into()])]
         }
+
         fn uninstall_cmds(&self, _spec: &ServiceSpec) -> Vec<Command> {
             vec![Command::lenient("fakectl", vec!["disable".into()])]
         }
+
         fn uninstall_files(&self, spec: &ServiceSpec) -> Vec<PathBuf> {
             vec![spec.data_dir.join("fake.unit")]
         }
+
         fn start_cmds(&self, _spec: &ServiceSpec) -> Vec<Command> {
             vec![Command::new("fakectl", vec!["start".into()])]
         }
+
         fn stop_cmds(&self, _spec: &ServiceSpec) -> Vec<Command> {
             vec![Command::new("fakectl", vec!["stop".into()])]
         }
+
         fn restart_cmds(&self, _spec: &ServiceSpec) -> Vec<Command> {
             vec![Command::new("fakectl", vec!["restart".into()])]
         }
+
         fn running(&self, _spec: &ServiceSpec) -> bool {
             false
         }
@@ -1252,9 +1275,11 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
+
         fn installed(&self, spec: &ServiceSpec) -> bool {
             FakeRunner.installed(spec)
         }
+
         fn install_files(
             &self,
             spec: &ServiceSpec,
@@ -1262,24 +1287,31 @@ mod tests {
         ) -> Vec<crate::spec::ServiceFile> {
             FakeRunner.install_files(spec, env)
         }
+
         fn install_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.install_cmds(spec)
         }
+
         fn uninstall_cmds(&self, _spec: &ServiceSpec) -> Vec<Command> {
             vec![Command::new("fakectl", vec!["disable".into()])]
         }
+
         fn uninstall_files(&self, spec: &ServiceSpec) -> Vec<PathBuf> {
             FakeRunner.uninstall_files(spec)
         }
+
         fn start_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.start_cmds(spec)
         }
+
         fn stop_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.stop_cmds(spec)
         }
+
         fn restart_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.restart_cmds(spec)
         }
+
         fn running(&self, spec: &ServiceSpec) -> bool {
             FakeRunner.running(spec)
         }
@@ -1293,9 +1325,11 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
+
         fn installed(&self, spec: &ServiceSpec) -> bool {
             FakeRunner.installed(spec)
         }
+
         fn install_files(
             &self,
             spec: &ServiceSpec,
@@ -1303,27 +1337,35 @@ mod tests {
         ) -> Vec<crate::spec::ServiceFile> {
             FakeRunner.install_files(spec, env)
         }
+
         fn validate(&self, _spec: &ServiceSpec, _env: &[(String, String)]) -> Option<String> {
             Some("the word carries a percent".into())
         }
+
         fn install_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.install_cmds(spec)
         }
+
         fn uninstall_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.uninstall_cmds(spec)
         }
+
         fn uninstall_files(&self, spec: &ServiceSpec) -> Vec<PathBuf> {
             FakeRunner.uninstall_files(spec)
         }
+
         fn start_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.start_cmds(spec)
         }
+
         fn stop_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.stop_cmds(spec)
         }
+
         fn restart_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.restart_cmds(spec)
         }
+
         fn running(&self, spec: &ServiceSpec) -> bool {
             FakeRunner.running(spec)
         }
@@ -1721,9 +1763,11 @@ mod tests {
         fn name(&self) -> &'static str {
             FakeRunner.name()
         }
+
         fn installed(&self, spec: &ServiceSpec) -> bool {
             FakeRunner.installed(spec)
         }
+
         fn install_files(
             &self,
             spec: &ServiceSpec,
@@ -1731,24 +1775,31 @@ mod tests {
         ) -> Vec<crate::spec::ServiceFile> {
             FakeRunner.install_files(spec, env)
         }
+
         fn install_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.install_cmds(spec)
         }
+
         fn uninstall_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.uninstall_cmds(spec)
         }
+
         fn uninstall_files(&self, spec: &ServiceSpec) -> Vec<PathBuf> {
             FakeRunner.uninstall_files(spec)
         }
+
         fn start_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.start_cmds(spec)
         }
+
         fn stop_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.stop_cmds(spec)
         }
+
         fn restart_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.restart_cmds(spec)
         }
+
         fn running(&self, _spec: &ServiceSpec) -> bool {
             true
         }
@@ -1983,9 +2034,11 @@ mod tests {
         fn name(&self) -> &'static str {
             FakeRunner.name()
         }
+
         fn installed(&self, spec: &ServiceSpec) -> bool {
             FakeRunner.installed(spec)
         }
+
         fn install_files(
             &self,
             spec: &ServiceSpec,
@@ -1993,27 +2046,35 @@ mod tests {
         ) -> Vec<crate::spec::ServiceFile> {
             FakeRunner.install_files(spec, env)
         }
+
         fn install_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.install_cmds(spec)
         }
+
         fn uninstall_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.uninstall_cmds(spec)
         }
+
         fn uninstall_files(&self, spec: &ServiceSpec) -> Vec<PathBuf> {
             FakeRunner.uninstall_files(spec)
         }
+
         fn start_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.start_cmds(spec)
         }
+
         fn stop_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.stop_cmds(spec)
         }
+
         fn restart_cmds(&self, spec: &ServiceSpec) -> Vec<Command> {
             FakeRunner.restart_cmds(spec)
         }
+
         fn running(&self, spec: &ServiceSpec) -> bool {
             FakeRunner.running(spec)
         }
+
         fn view(&self, _spec: &ServiceSpec) -> ManagerView {
             // The manager answers — and says it never heard of the unit,
             // while the artifact files stand right there.

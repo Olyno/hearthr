@@ -124,3 +124,7 @@ pub use runner::{detect, detect_os, runner_available, ManagerView, OsServiceRunn
 pub use service::{IntoEnvPairs, Service, ServiceBuilder};
 pub use spec::{Command, ServiceFile, ServiceSpec, ServiceState, UnitId};
 pub use validate::SpecFileError;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+pub(crate) mod tempfile;

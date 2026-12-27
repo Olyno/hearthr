@@ -240,6 +240,7 @@ pub(crate) fn prune_leftovers(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempfile;
 
     #[test]
     fn a_held_lock_blocks_a_second_holder_until_release() {

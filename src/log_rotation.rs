@@ -193,6 +193,7 @@ pub fn list_log_files(path: &Path, max_files: u32) -> Vec<PathBuf> {
     if path.is_file() {
         files.push(path.to_path_buf());
     }
+
     for index in 1..=max_files {
         let archive = rotated_log_path(path, index);
         if archive.is_file() {
@@ -417,25 +418,16 @@ impl RotatingWriter {
     /// too, leaving the handle intact so the next write can recover once
     /// the directory is restored.
     fn sync_handle(&mut self) -> std::io::Result<()> {
-        if self.file.is_none() {
+        let Some(handle) = self.file.as_ref() else {
             return self.reopen_now();
-        }
-        match std::fs::metadata(&self.path) {
-            Ok(path_meta) => {
-                let handle_meta = self
-                    .file
-                    .as_ref()
-                    .expect("checked above")
-                    .metadata()
-                    .map_err(|err| {
-                        std::io::Error::other(format!("stat {}: {err}", self.path.display()))
-                    })?;
-                if same_file(&path_meta, &handle_meta) {
-                    self.current_bytes = handle_meta.len();
-                    return Ok(());
-                }
-                self.reopen_now()
+        };
+
+        match path_matches_handle(&self.path, handle) {
+            Ok(Some(len)) => {
+                self.current_bytes = len;
+                Ok(())
             }
+            Ok(None) => self.reopen_now(),
             Err(err) if err.kind() == ErrorKind::NotFound => self.reopen_now(),
             Err(err) => self.reopen_now().map_err(|reopen_err| {
                 std::io::Error::other(format!(
@@ -494,24 +486,106 @@ impl Write for RotatingWriter {
 }
 
 /// Does the file at the active path and the handle the writer holds name
-/// the same file? Identity on platforms that expose one; last-resort size
-/// and mtime agreement elsewhere.
+/// the same file? Returns the handle's current length on a match, `None`
+/// when they diverge. Uses stable OS file identities where available and
+/// falls back to size and mtime elsewhere.
 #[cfg(unix)]
-fn same_file(path_meta: &std::fs::Metadata, handle_meta: &std::fs::Metadata) -> bool {
+fn path_matches_handle(path: &Path, handle: &File) -> std::io::Result<Option<u64>> {
     use std::os::unix::fs::MetadataExt;
-    path_meta.dev() == handle_meta.dev() && path_meta.ino() == handle_meta.ino()
+
+    let path_meta = std::fs::metadata(path)?;
+    let handle_meta = handle
+        .metadata()
+        .map_err(|err| std::io::Error::other(format!("stat {}: {err}", path.display())))?;
+
+    if path_meta.dev() == handle_meta.dev() && path_meta.ino() == handle_meta.ino() {
+        return Ok(Some(handle_meta.len()));
+    }
+
+    Ok(None)
 }
 
 #[cfg(all(not(unix), windows))]
-fn same_file(path_meta: &std::fs::Metadata, handle_meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    path_meta.volume_serial_number() == handle_meta.volume_serial_number()
-        && path_meta.file_index() == handle_meta.file_index()
+fn path_matches_handle(path: &Path, handle: &File) -> std::io::Result<Option<u64>> {
+    let path_file = File::open(path)?;
+    let handle_meta = handle
+        .metadata()
+        .map_err(|err| std::io::Error::other(format!("stat {}: {err}", path.display())))?;
+    let path_id = windows_file_identity(&path_file);
+    let handle_id = windows_file_identity(handle);
+
+    if path_id.is_some() && path_id == handle_id {
+        return Ok(Some(handle_meta.len()));
+    }
+
+    Ok(None)
+}
+
+#[cfg(all(not(unix), windows))]
+fn windows_file_identity(file: &File) -> Option<(u32, u32, u32)> {
+    use std::ffi::c_void;
+    use std::mem::MaybeUninit;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut info = MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `file` owns a live OS handle and `info` points to properly
+    // aligned, writable storage matching Win32 `BY_HANDLE_FILE_INFORMATION`.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+
+    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    Some((
+        info.dw_volume_serial_number,
+        info.n_file_index_high,
+        info.n_file_index_low,
+    ))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn same_file(path_meta: &std::fs::Metadata, handle_meta: &std::fs::Metadata) -> bool {
-    path_meta.len() == handle_meta.len() && path_meta.modified().ok() == handle_meta.modified().ok()
+fn path_matches_handle(path: &Path, handle: &File) -> std::io::Result<Option<u64>> {
+    let path_meta = std::fs::metadata(path)?;
+    let handle_meta = handle
+        .metadata()
+        .map_err(|err| std::io::Error::other(format!("stat {}: {err}", path.display())))?;
+
+    if path_meta.len() == handle_meta.len()
+        && path_meta.modified().ok() == handle_meta.modified().ok()
+    {
+        return Ok(Some(handle_meta.len()));
+    }
+
+    Ok(None)
 }
 
 fn open_append(path: &Path) -> Result<(File, u64), String> {
@@ -530,6 +604,7 @@ fn open_append(path: &Path) -> Result<(File, u64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempfile;
 
     #[test]
     fn rotate_log_shifts_and_bounds_archives() {
